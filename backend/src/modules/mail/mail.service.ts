@@ -6,23 +6,94 @@ import { Transporter } from 'nodemailer';
 export class MailService {
   private readonly logger = new Logger(MailService.name);
 
+  private readonly SMTP_TIMEOUT_MS = 7000;
+
   // Dynamic transporter factory to support runtime .env changes and Google Workspace / Outlook hosts
   private getTransporter(overrideHost?: string): Transporter {
     const host = overrideHost || process.env.SMTP_HOST || 'smtp.gmail.com';
     const port = parseInt(process.env.SMTP_PORT || '587', 10);
-    const user = process.env.SMTP_USER || 'int.it@steradiancapital.com';
-    const pass = process.env.SMTP_PASS || 'Admin@#$543';
+    const user = process.env.SMTP_USER || '';
+    const pass = process.env.SMTP_PASS || '';
 
     return nodemailer.createTransport({
       host,
       port,
       secure: port === 465,
       requireTLS: port === 587,
+      connectionTimeout: 5000,
+      greetingTimeout: 5000,
+      socketTimeout: 7000,
       auth: user && pass ? { user, pass } : undefined,
       tls: {
         rejectUnauthorized: false,
       },
     });
+  }
+
+  private async runWithSmtpTimeout<T>(
+    transporter: Transporter,
+    operation: () => Promise<T>,
+    timeoutMs = this.SMTP_TIMEOUT_MS,
+  ): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        operation(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            try {
+              transporter.close();
+            } catch {
+              // ignore close errors
+            }
+            const err: any = new Error(
+              `SMTP connection timed out after ${Math.round(timeoutMs / 1000)}s`,
+            );
+            err.code = 'ETIMEDOUT';
+            reject(err);
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      try {
+        transporter.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+
+  private formatSmtpError(err: any): string {
+    const host = process.env.SMTP_HOST || 'smtp.gmail.com';
+    const port = process.env.SMTP_PORT || '587';
+    const user = process.env.SMTP_USER || 'int.it@steradiancapital.com';
+    const isGoogle = host.includes('gmail') || host.includes('google');
+
+    const isAuthError =
+      err?.responseCode === 535 ||
+      err?.message?.includes('535') ||
+      err?.code === 'EAUTH' ||
+      err?.message?.includes('BadCredentials') ||
+      err?.message?.includes('Username and Password not accepted');
+
+    if (isAuthError) {
+      return isGoogle
+        ? `Google Workspace Authentication Failed (535): Google requires a 16-character App Password. Generate an App Password at https://myaccount.google.com/apppasswords for ${user} and set SMTP_PASS (or configure SMTP relay in admin.google.com).`
+        : `SMTP Authentication Unsuccessful (535): Verify credentials for ${user} or generate an App Password.`;
+    }
+
+    const isTimeoutOrBlocked =
+      err?.code === 'ETIMEDOUT' ||
+      err?.code === 'ESOCKET' ||
+      err?.code === 'ECONNREFUSED' ||
+      /timed out|timeout/i.test(err?.message || '');
+
+    if (isTimeoutOrBlocked) {
+      return `Outbound SMTP (${host}:${port}) timed out or is blocked by the hosting platform. Share the generated credentials manually or use an HTTP email API / paid Railway SMTP egress.`;
+    }
+
+    return err?.message || 'SMTP delivery failed.';
   }
 
   private get fromAddress(): string {
@@ -39,7 +110,11 @@ export class MailService {
     password: string;
     portalUrl?: string;
   }): Promise<{ success: boolean; messageId?: string; error?: string }> {
-    const portalUrl = options.portalUrl || 'http://localhost:5175';
+    const portalUrl =
+      options.portalUrl ||
+      process.env.APP_URL ||
+      process.env.PORTAL_URL ||
+      'http://localhost:3000/login';
 
     const html = `
 <!DOCTYPE html>
@@ -129,46 +204,22 @@ Sent by IT Manager — Steradian Capital.`;
 
     const transporter = this.getTransporter();
     try {
-      const info = await transporter.sendMail({
-        from: this.fromAddress,
-        to: `"${options.toName}" <${options.toEmail}>`,
-        subject: `🔐 HOD Portal Access Credentials — ${options.department}, ${options.company}`,
-        text,
-        html,
-      });
+      const info = await this.runWithSmtpTimeout(transporter, () =>
+        transporter.sendMail({
+          from: this.fromAddress,
+          to: `"${options.toName}" <${options.toEmail}>`,
+          subject: `🔐 HOD Portal Access Credentials — ${options.department}, ${options.company}`,
+          text,
+          html,
+        }),
+      );
 
       this.logger.log(`HOD credentials email dispatched → ${options.toEmail} [${info.messageId}]`);
       return { success: true, messageId: info.messageId };
     } catch (err: any) {
-      const isAuthError =
-        err?.responseCode === 535 ||
-        err?.message?.includes('535') ||
-        err?.code === 'EAUTH' ||
-        err?.message?.includes('BadCredentials') ||
-        err?.message?.includes('Username and Password not accepted');
-
-      const host = process.env.SMTP_HOST || 'smtp.gmail.com';
-      const user = process.env.SMTP_USER || 'int.it@steradiancapital.com';
-      const isGoogle = host.includes('gmail') || host.includes('google');
-
-      if (isAuthError) {
-        const errMsg = isGoogle
-          ? `Google Workspace Authentication Failed (535): Google requires a 16-character App Password. Generate an App Password at https://myaccount.google.com/apppasswords for ${user} and set in backend/.env -> SMTP_PASS (or configure SMTP relay in admin.google.com).`
-          : `SMTP Authentication Unsuccessful (535): Verify credentials for ${user} or generate an App Password.`;
-
-        this.logger.error(
-          `Failed to send HOD credentials email to ${options.toEmail}: ${err?.message}\n` +
-          `[GOOGLE WORKSPACE EMAIL FIX GUIDE]:\n` +
-          `1. Sign in as ${user} at https://myaccount.google.com/apppasswords\n` +
-          `2. Generate a 16-character App Password (name it "Ticketing Platform")\n` +
-          `3. Copy the 16 characters and update SMTP_PASS in backend/.env\n` +
-          `4. (Optional via Google Admin): In admin.google.com > Apps > Google Workspace > Gmail > Routing, configure "SMTP relay service".`
-        );
-        return { success: false, error: errMsg };
-      }
-
-      this.logger.error(`Failed to send HOD credentials email to ${options.toEmail}: ${err?.message}`);
-      return { success: false, error: err?.message };
+      const formattedError = this.formatSmtpError(err);
+      this.logger.error(`Failed to send HOD credentials email to ${options.toEmail}: ${formattedError}`);
+      return { success: false, error: formattedError };
     }
   }
 
@@ -181,13 +232,11 @@ Sent by IT Manager — Steradian Capital.`;
     password: string;
     portalUrl?: string;
   }): Promise<{ success: boolean; messageId?: string; error?: string }> {
-    const defaultPortalUrl =
-      options.role === 'HOD'
-        ? 'http://localhost:5175'
-        : options.role === 'IT_MANAGER' || options.role === 'IT_ASSISTANT' || options.role === 'SYSTEM_ADMIN'
-        ? 'http://localhost:5174'
-        : 'http://localhost:5173';
-    const portalUrl = options.portalUrl || defaultPortalUrl;
+    const portalUrl =
+      options.portalUrl ||
+      process.env.APP_URL ||
+      process.env.PORTAL_URL ||
+      'http://localhost:3000/login';
 
     const portalName =
       options.role === 'HOD'
@@ -287,73 +336,36 @@ Sent by IT Administrator — Steradian Capital (hw@steradiancapital.com).`;
 
     const transporter = this.getTransporter();
     try {
-      const info = await transporter.sendMail({
-        from: this.fromAddress,
-        to: `"${options.toName}" <${options.toEmail}>`,
-        subject: `🔐 Your IT Service Portal Login Credentials — ${options.company}`,
-        text,
-        html,
-      });
+      const info = await this.runWithSmtpTimeout(transporter, () =>
+        transporter.sendMail({
+          from: this.fromAddress,
+          to: `"${options.toName}" <${options.toEmail}>`,
+          subject: `🔐 Your IT Service Portal Login Credentials — ${options.company}`,
+          text,
+          html,
+        }),
+      );
 
       this.logger.log(`User credentials email dispatched → ${options.toEmail} [${info.messageId}]`);
       return { success: true, messageId: info.messageId };
     } catch (err: any) {
-      const isAuthError =
-        err?.responseCode === 535 ||
-        err?.message?.includes('535') ||
-        err?.code === 'EAUTH' ||
-        err?.message?.includes('BadCredentials') ||
-        err?.message?.includes('Username and Password not accepted');
-
-      const host = process.env.SMTP_HOST || 'smtp.gmail.com';
-      const user = process.env.SMTP_USER || 'int.it@steradiancapital.com';
-      const isGoogle = host.includes('gmail') || host.includes('google');
-
-      if (isAuthError) {
-        const errMsg = isGoogle
-          ? `Google Workspace Authentication Failed (535): Google requires a 16-character App Password. Generate an App Password at https://myaccount.google.com/apppasswords for ${user} and set in backend/.env -> SMTP_PASS (or configure SMTP relay in admin.google.com).`
-          : `SMTP Authentication Unsuccessful (535): Verify credentials for ${user} or generate an App Password.`;
-
-        this.logger.error(
-          `Failed to send user credentials email to ${options.toEmail}: ${err?.message}\n` +
-          `[GOOGLE WORKSPACE EMAIL FIX GUIDE]:\n` +
-          `1. Sign in as ${user} at https://myaccount.google.com/apppasswords\n` +
-          `2. Generate a 16-character App Password (name it "Ticketing Platform")\n` +
-          `3. Copy the 16 characters and update SMTP_PASS in backend/.env\n` +
-          `4. (Optional via Google Admin): In admin.google.com > Apps > Google Workspace > Gmail > Routing, configure "SMTP relay service".`
-        );
-        return { success: false, error: errMsg };
-      }
-
-      this.logger.error(`Failed to send user credentials email to ${options.toEmail}: ${err?.message}`);
-      return { success: false, error: err?.message };
+      const formattedError = this.formatSmtpError(err);
+      this.logger.error(`Failed to send user credentials email to ${options.toEmail}: ${formattedError}`);
+      return { success: false, error: formattedError };
     }
   }
 
   async verifyConnection(): Promise<{ success: boolean; message: string; host?: string; error?: string }> {
     const host = process.env.SMTP_HOST || 'smtp.gmail.com';
     const user = process.env.SMTP_USER || 'int.it@steradiancapital.com';
-    const isGoogle = host.includes('gmail') || host.includes('google');
     const transporter = this.getTransporter();
     try {
-      await transporter.verify();
+      await this.runWithSmtpTimeout(transporter, () => transporter.verify());
       this.logger.log(`SMTP connection verified successfully on ${host} ✓`);
       return { success: true, message: `Connected and authenticated successfully to ${host} as ${user}`, host };
     } catch (err: any) {
-      this.logger.warn(`SMTP verification failed on ${host}: ${err?.message}`);
-      const isAuthError =
-        err?.responseCode === 535 ||
-        err?.message?.includes('535') ||
-        err?.code === 'EAUTH' ||
-        err?.message?.includes('BadCredentials') ||
-        err?.message?.includes('Username and Password not accepted');
-
-      const message = isAuthError
-        ? isGoogle
-          ? `Google Workspace rejected login for ${user}. Google requires a 16-character App Password from https://myaccount.google.com/apppasswords (set in backend/.env as SMTP_PASS) or configuring SMTP Relay in admin.google.com.`
-          : `Mail server rejected SMTP Authentication (535). Verify credentials or generate an App Password for ${user}.`
-        : err?.message;
-
+      const message = this.formatSmtpError(err);
+      this.logger.warn(`SMTP verification failed on ${host}: ${message}`);
       return {
         success: false,
         message,
@@ -368,22 +380,25 @@ Sent by IT Administrator — Steradian Capital (hw@steradiancapital.com).`;
     const user = process.env.SMTP_USER || 'int.it@steradiancapital.com';
     const transporter = this.getTransporter();
     try {
-      const info = await transporter.sendMail({
-        from: this.fromAddress,
-        to: toEmail,
-        subject: 'NEXUS ITSM — SMTP Test Notification',
-        text: `This is a live test email from your ITSM Platform (${host} via ${user}) sent at ${new Date().toISOString()}.`,
-        html: `<div style="font-family:Arial,sans-serif;padding:20px;border:1px solid #e2e8f0;border-radius:10px;max-width:520px;"><h2 style="margin:0 0 8px;color:#0f172a;">SMTP Connection Verified</h2><p style="color:#475569;font-size:14px;">This test email confirms your mail server configuration (<strong>${host}</strong> via <strong>${user}</strong>) is working properly.</p><p style="color:#94a3b8;font-size:12px;">Timestamp: ${new Date().toISOString()}</p></div>`,
-      });
+      const info = await this.runWithSmtpTimeout(transporter, () =>
+        transporter.sendMail({
+          from: this.fromAddress,
+          to: toEmail,
+          subject: 'NEXUS ITSM — SMTP Test Notification',
+          text: `This is a live test email from your ITSM Platform (${host} via ${user}) sent at ${new Date().toISOString()}.`,
+          html: `<div style="font-family:Arial,sans-serif;padding:20px;border:1px solid #e2e8f0;border-radius:10px;max-width:520px;"><h2 style="margin:0 0 8px;color:#0f172a;">SMTP Connection Verified</h2><p style="color:#475569;font-size:14px;">This test email confirms your mail server configuration (<strong>${host}</strong> via <strong>${user}</strong>) is working properly.</p><p style="color:#94a3b8;font-size:12px;">Timestamp: ${new Date().toISOString()}</p></div>`,
+        }),
+      );
       return {
         success: true,
         message: `Test email sent successfully to ${toEmail}`,
         messageId: info.messageId,
       };
     } catch (err: any) {
+      const message = this.formatSmtpError(err);
       return {
         success: false,
-        message: err?.message || 'Failed to send test email.',
+        message,
         error: err?.message,
       };
     }

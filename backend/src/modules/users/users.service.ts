@@ -404,6 +404,7 @@ export class UsersService {
     departmentName: string;
     departmentId?: string;
     replaceExisting?: boolean;
+    portalUrl?: string;
   }) {
     if (
       !data.email ||
@@ -496,14 +497,20 @@ export class UsersService {
       { merge: true },
     );
 
-    // Send real email via IT Manager SMTP account (hw@steradiancapital.com)
+    const portalUrl =
+      data.portalUrl ||
+      process.env.APP_URL ||
+      process.env.PORTAL_URL ||
+      'http://localhost:3000/login';
+
+    // Send real email via IT Manager SMTP account
     const mailResult = await this.mailService.sendHodCredentials({
       toEmail: email,
       toName: displayName,
       company: data.company,
       department: data.departmentName,
       password: data.password,
-      portalUrl: 'http://localhost:5175',
+      portalUrl,
     });
 
     // Record Company Email Dispatch notification
@@ -514,7 +521,7 @@ export class UsersService {
       company: data.company,
       department: data.departmentName,
       subject: `Official HOD Portal Access Credentials - ${data.company}`,
-      portalUrl: 'http://localhost:5175',
+      portalUrl,
       temporaryPassword: data.password,
       sentAt: now,
       status: mailResult.success ? 'DELIVERED' : 'FAILED',
@@ -821,6 +828,7 @@ export class UsersService {
     epfNo?: string;
     designation?: string;
     hodName?: string;
+    portalUrl?: string;
   }) {
     if (!data.email || !data.firstName || !data.lastName || !data.company || !data.departmentName) {
       throw new BadRequestException(
@@ -869,6 +877,12 @@ export class UsersService {
 
     await this.firebaseService.doc(this.COLLECTION, id).set(newUser);
 
+    const portalUrl =
+      data.portalUrl ||
+      process.env.APP_URL ||
+      process.env.PORTAL_URL ||
+      'http://localhost:3000/login';
+
     // Send real email credentials via IT Manager SMTP
     const mailResult = await this.mailService.sendUserCredentials({
       toEmail: email,
@@ -877,6 +891,7 @@ export class UsersService {
       company: data.company,
       department: data.departmentName,
       password: plainPassword,
+      portalUrl,
     });
 
     const emailDispatch: any = {
@@ -887,12 +902,7 @@ export class UsersService {
       department: data.departmentName,
       role: assignedRole,
       subject: `Your IT Service Portal Login Credentials - ${data.company}`,
-      portalUrl:
-        assignedRole === Role.HOD
-          ? 'http://localhost:5175'
-          : [Role.IT_MANAGER, Role.IT_ASSISTANT, Role.SYSTEM_ADMIN].includes(assignedRole as any)
-            ? 'http://localhost:5174'
-            : 'http://localhost:5173',
+      portalUrl,
       temporaryPassword: plainPassword,
       sentAt: now,
       status: mailResult.success ? 'DELIVERED' : 'FAILED',
@@ -928,7 +938,7 @@ export class UsersService {
     };
   }
 
-  async dispatchCredentials(userId: string, customPassword?: string) {
+  async dispatchCredentials(userId: string, customPassword?: string, portalUrlOverride?: string) {
     const user = await this.findById(userId);
     if (!user) {
       throw new NotFoundException('User not found');
@@ -949,6 +959,12 @@ export class UsersService {
       updatedAt: now,
     });
 
+    const portalUrl =
+      portalUrlOverride ||
+      process.env.APP_URL ||
+      process.env.PORTAL_URL ||
+      'http://localhost:3000/login';
+
     const mailResult = await this.mailService.sendUserCredentials({
       toEmail: user.email,
       toName: user.displayName || `${user.firstName || ''} ${user.lastName || ''}`.trim() || user.email,
@@ -956,6 +972,7 @@ export class UsersService {
       company: user.company || 'SCI',
       department: user.departmentName || 'General',
       password: plainPassword,
+      portalUrl,
     });
 
     const emailDispatch: any = {
@@ -966,12 +983,7 @@ export class UsersService {
       department: user.departmentName || 'General',
       role: user.role,
       subject: `Your IT Service Portal Login Credentials - ${user.company || 'SCI'}`,
-      portalUrl:
-        user.role === Role.HOD
-          ? 'http://localhost:5175'
-          : [Role.IT_MANAGER, Role.IT_ASSISTANT, Role.SYSTEM_ADMIN].includes(user.role as any)
-            ? 'http://localhost:5174'
-            : 'http://localhost:5173',
+      portalUrl,
       temporaryPassword: plainPassword,
       sentAt: now,
       status: mailResult.success ? 'DELIVERED' : 'FAILED',

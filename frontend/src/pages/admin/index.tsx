@@ -366,7 +366,7 @@ export function AdminPage({
         role: 'HOD',
         company: hodCompany,
         department: hodDept,
-        portalUrl: 'http://localhost:5175',
+        portalUrl: `${window.location.origin}/login`,
         temporaryPassword: hodPassword,
         sentAt: new Date().toISOString(),
         status: res.data?.mailDelivered ? 'DELIVERED' : 'FAILED',
@@ -442,7 +442,7 @@ export function AdminPage({
         role: userRole,
         company: userCompany,
         department: userDept,
-        portalUrl: userRole === 'EMPLOYEE' ? 'http://localhost:5173' : 'http://localhost:5174',
+        portalUrl: `${window.location.origin}/login`,
         temporaryPassword: userPassword,
         sentAt: new Date().toISOString(),
         status: res.data?.mailDelivered ? 'DELIVERED' : 'FAILED',
@@ -488,7 +488,7 @@ export function AdminPage({
         company: selectedUserForDispatch.company || 'SCI',
         department: selectedUserForDispatch.departmentName || 'General',
         role: selectedUserForDispatch.role,
-        portalUrl: selectedUserForDispatch.role === 'HOD' ? 'http://localhost:5175' : selectedUserForDispatch.role === 'EMPLOYEE' ? 'http://localhost:5173' : 'http://localhost:5174',
+        portalUrl: `${window.location.origin}/login`,
         temporaryPassword: dispatchCustomPassword,
         sentAt: new Date().toISOString(),
         status: res.data?.mailDelivered ? 'DELIVERED' : 'FAILED',
@@ -513,7 +513,7 @@ export function AdminPage({
     const text = `=========================================
 OFFICIAL ${roleTitle}
 =========================================
-Portal URL        : ${dispatchedEmail.portalUrl || 'http://localhost:5173'}
+Portal URL        : ${dispatchedEmail.portalUrl || `${window.location.origin}/login`}
 Company Email     : ${dispatchedEmail.to}
 Temporary Password: ${dispatchedEmail.temporaryPassword}
 Assigned Role     : ${dispatchedEmail.role || (isHod ? 'HOD' : 'EMPLOYEE')}
@@ -542,7 +542,7 @@ Your official corporate user account for the Steradian Capital IT Service Desk h
 Below are your confidential access credentials:
 --------------------------------------------------
 Portal Name        : ${portalName}
-Portal URL         : ${d.portalUrl || 'http://localhost:5173'}
+Portal URL         : ${d.portalUrl || `${window.location.origin}/login`}
 Company Email      : ${d.to}
 Temporary Password : ${d.temporaryPassword}
 Assigned Role      : ${d.role || (isHod ? 'HOD' : 'EMPLOYEE')}

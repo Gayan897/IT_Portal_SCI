@@ -1,10 +1,17 @@
 import {
-  Controller, Get, Post, Patch, Delete, Param, Body, Query, BadRequestException,
+  Controller, Get, Post, Patch, Delete, Param, Body, Query, Req, BadRequestException,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
+import { Request } from 'express';
 import { UsersService } from './users.service';
 import { Roles, CurrentUser } from '../../common/decorators';
 import { Role } from '../../common/interfaces/types';
+
+function resolveLoginUrl(req: Request): string | undefined {
+  const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
+  const host = req.get('host');
+  return host ? `${proto}://${host}/login` : undefined;
+}
 
 @ApiTags('users')
 @ApiBearerAuth()
@@ -15,22 +22,22 @@ export class UsersController {
   @Post('hod')
   @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER)
   @ApiOperation({ summary: 'Register a new Head of Department (HOD)' })
-  async registerHod(@Body() body: any) {
-    return this.usersService.registerHod(body);
+  async registerHod(@Body() body: any, @Req() req: Request) {
+    return this.usersService.registerHod({ ...body, portalUrl: body?.portalUrl || resolveLoginUrl(req) });
   }
 
   @Post('provision')
   @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER)
   @ApiOperation({ summary: 'Provision a user account and dispatch login credentials to working email' })
-  async provisionUser(@Body() body: any) {
-    return this.usersService.provisionUser(body);
+  async provisionUser(@Body() body: any, @Req() req: Request) {
+    return this.usersService.provisionUser({ ...body, portalUrl: body?.portalUrl || resolveLoginUrl(req) });
   }
 
   @Post(':id/dispatch-credentials')
   @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER)
   @ApiOperation({ summary: 'Re-send / reset user credentials and dispatch to working email' })
-  async dispatchCredentials(@Param('id') id: string, @Body() body: { password?: string }) {
-    return this.usersService.dispatchCredentials(id, body?.password);
+  async dispatchCredentials(@Param('id') id: string, @Body() body: { password?: string }, @Req() req: Request) {
+    return this.usersService.dispatchCredentials(id, body?.password, resolveLoginUrl(req));
   }
 
   @Get('hods')
