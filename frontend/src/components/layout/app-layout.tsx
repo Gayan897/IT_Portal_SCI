@@ -143,7 +143,11 @@ export function AppLayout() {
       } else if (pathname === '/profile') {
         openTab({ id: 'profile', type: 'profile', label: 'My Profile' });
       } else {
-        openTab({ id: 'dashboard', type: 'dashboard', label: isEmployee ? 'Self-Service Desk' : 'Dashboard' });
+        openTab({
+          id: 'dashboard',
+          type: 'dashboard',
+          label: isEmployee ? 'Self-Service Desk' : isHod ? 'Department Command' : 'Dashboard',
+        });
       }
     }
   }, []);
