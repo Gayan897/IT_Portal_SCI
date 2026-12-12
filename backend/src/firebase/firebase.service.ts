@@ -9,6 +9,7 @@ export class FirebaseService implements OnModuleInit {
   private _firestore: admin.firestore.Firestore;
   private _auth: admin.auth.Auth;
   private _storage: admin.storage.Storage;
+  private _isConfigured = false;
 
   constructor(private configService: ConfigService) {}
 
@@ -19,8 +20,16 @@ export class FirebaseService implements OnModuleInit {
     const storageBucket = this.configService.get<string>('firebase.storageBucket');
 
     if (!projectId || !clientEmail || !privateKey) {
+      this._isConfigured = false;
+      const missing = [
+        !projectId && 'FIREBASE_PROJECT_ID',
+        !clientEmail && 'FIREBASE_CLIENT_EMAIL',
+        !privateKey && 'FIREBASE_PRIVATE_KEY',
+      ]
+        .filter(Boolean)
+        .join(', ');
       this.logger.warn(
-        'Firebase credentials not fully configured. Using emulator or default credentials.',
+        `Firebase credentials missing (${missing}) — falling back to emulator/default credentials. Set these env vars (or FIREBASE_SERVICE_ACCOUNT_JSON) in production.`,
       );
       if (!admin.apps.length) {
         this.app = admin.initializeApp({
@@ -31,6 +40,7 @@ export class FirebaseService implements OnModuleInit {
         this.app = admin.apps[0]!;
       }
     } else {
+      this._isConfigured = true;
       if (!admin.apps.length) {
         this.app = admin.initializeApp({
           credential: admin.credential.cert({
@@ -55,6 +65,10 @@ export class FirebaseService implements OnModuleInit {
     });
 
     this.logger.log('Firebase initialized successfully');
+  }
+
+  get isConfigured(): boolean {
+    return this._isConfigured;
   }
 
   get firestore(): admin.firestore.Firestore {
