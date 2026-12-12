@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   ForbiddenException,
+  BadRequestException,
   Logger,
 } from '@nestjs/common';
 import { FirebaseService } from '../../firebase/firebase.service';
@@ -153,6 +154,13 @@ export class TasksService {
       }
     }
 
+    const startDate = dto.startDate || dto.dueDate || todayStr;
+    const endDate = dto.endDate || dto.dueDate || startDate;
+
+    if (endDate < startDate) {
+      throw new BadRequestException('End date cannot be earlier than start date.');
+    }
+
     const task: any = {
       id,
       taskNumber,
@@ -171,7 +179,9 @@ export class TasksService {
       createdByName: user.displayName,
       createdByEmail: user.email || '',
       createdByRole: user.role,
-      dueDate: dto.dueDate || todayStr,
+      startDate,
+      endDate,
+      dueDate: endDate,
       checklist: plainChecklist,
       completionNotes: null,
       blockReason: null,
@@ -233,12 +243,13 @@ export class TasksService {
     if (filters.category && filters.category !== 'all') {
       query = query.where('category', '==', filters.category);
     }
-    if (filters.date) {
-      query = query.where('dueDate', '==', filters.date);
-    }
 
     const snapshot = await query.get();
     let tasks = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() } as any));
+
+    if (filters.date) {
+      tasks = tasks.filter((t) => this.isTaskActiveOnDate(t, filters.date!));
+    }
 
     // Sort in-memory to prevent complex composite index requirements
     const priorityWeights: Record<string, number> = {
@@ -302,8 +313,15 @@ export class TasksService {
     }
 
     const now = new Date().toISOString();
+    const nextStart = dto.startDate ?? existing.startDate ?? existing.dueDate;
+    const nextEnd = dto.endDate ?? dto.dueDate ?? existing.endDate ?? existing.dueDate;
+    if (nextStart && nextEnd && nextEnd < nextStart) {
+      throw new BadRequestException('End date cannot be earlier than start date.');
+    }
+
     const updates: any = {
       ...dto,
+      ...(dto.endDate && !dto.dueDate ? { dueDate: dto.endDate } : {}),
       updatedAt: now,
     };
 
@@ -456,7 +474,7 @@ export class TasksService {
     const snapshot = await query.get();
     const tasks = snapshot.docs.map((d) => d.data() as any);
 
-    const todayTasks = tasks.filter((t) => t.dueDate === todayStr);
+    const todayTasks = tasks.filter((t) => this.isTaskActiveOnDate(t, todayStr));
 
     const totalToday = todayTasks.length;
     const completedToday = todayTasks.filter((t) => t.status === TaskStatus.COMPLETED).length;
@@ -489,5 +507,12 @@ export class TasksService {
         pending: overallPending,
       },
     };
+  }
+
+  private isTaskActiveOnDate(task: any, targetDate: string): boolean {
+    const start = task.startDate || task.dueDate;
+    const end = task.endDate || task.dueDate || start;
+    if (!start) return false;
+    return targetDate >= start && targetDate <= end;
   }
 }

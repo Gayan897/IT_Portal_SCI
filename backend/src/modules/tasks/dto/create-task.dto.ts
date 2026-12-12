@@ -86,6 +86,16 @@ export class CreateTaskDto {
   @ApiPropertyOptional({ example: '2026-11-15' })
   @IsString()
   @IsOptional()
+  startDate?: string;
+
+  @ApiPropertyOptional({ example: '2026-11-16' })
+  @IsString()
+  @IsOptional()
+  endDate?: string;
+
+  @ApiPropertyOptional({ example: '2026-11-15' })
+  @IsString()
+  @IsOptional()
   dueDate?: string;
 
   @ApiPropertyOptional({ type: [ChecklistItemDto] })

@@ -69,6 +69,16 @@ export class UpdateTaskDto {
   @ApiPropertyOptional()
   @IsString()
   @IsOptional()
+  startDate?: string;
+
+  @ApiPropertyOptional()
+  @IsString()
+  @IsOptional()
+  endDate?: string;
+
+  @ApiPropertyOptional()
+  @IsString()
+  @IsOptional()
   dueDate?: string;
 
   @ApiPropertyOptional({ type: [ChecklistItemDto] })

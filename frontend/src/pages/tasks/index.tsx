@@ -80,7 +80,8 @@ export function TasksPage() {
   const [newDepartment, setNewDepartment] = useState('');
   const [newPriority, setNewPriority] = useState<TaskPriority>('MEDIUM');
   const [newAssignedToId, setNewAssignedToId] = useState('');
-  const [newDueDate, setNewDueDate] = useState(todayStr);
+  const [newStartDate, setNewStartDate] = useState(todayStr);
+  const [newEndDate, setNewEndDate] = useState(todayStr);
   const [checklistItems, setChecklistItems] = useState<{ id: string; text: string; done: boolean }[]>([]);
   const [newChecklistText, setNewChecklistText] = useState('');
 
@@ -203,6 +204,10 @@ export function TasksPage() {
   const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTitle.trim()) return;
+    if (newStartDate && newEndDate && newEndDate < newStartDate) {
+      alert('End date cannot be earlier than start date.');
+      return;
+    }
 
     try {
       setCreatingTask(true);
@@ -219,7 +224,9 @@ export function TasksPage() {
         assignedToName: selectedAgent?.displayName || user?.displayName,
         assignedToEmail: selectedAgent?.email || user?.email,
         assignedToRole: selectedAgent?.role || user?.role,
-        dueDate: newDueDate,
+        startDate: newStartDate,
+        endDate: newEndDate,
+        dueDate: newEndDate,
         checklist: checklistItems,
       });
 
@@ -240,7 +247,8 @@ export function TasksPage() {
     setNewCompany('');
     setNewDepartment('');
     setNewPriority('MEDIUM');
-    setNewDueDate(todayStr);
+    setNewStartDate(todayStr);
+    setNewEndDate(todayStr);
     setChecklistItems([]);
     setNewChecklistText('');
   };
@@ -815,40 +823,63 @@ export function TasksPage() {
                 </div>
               </div>
 
+              <div>
+                <label className="block text-slate-700 font-semibold mb-1">Assignee</label>
+                {isItAssistant ? (
+                  /* IT Assistant: Locked to self - read only */
+                  <div className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-slate-50 text-slate-700 flex items-center gap-2 cursor-not-allowed">
+                    <div className="w-5 h-5 rounded-full bg-blue-100 text-blue-700 font-bold flex items-center justify-center text-[9px]">
+                      {user?.displayName?.[0] || 'A'}
+                    </div>
+                    <span className="font-medium">{user?.displayName || 'Myself'}</span>
+                    <span className="text-[10px] text-slate-400 ml-auto">(IT Assistant - Myself)</span>
+                  </div>
+                ) : (
+                  /* IT Manager / SysAdmin: Choose from real DB agents */
+                  <select
+                    value={newAssignedToId}
+                    onChange={(e) => setNewAssignedToId(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  >
+                    {agents.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.label || `${a.displayName} (${a.role})`}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-slate-700 font-semibold mb-1">Assignee</label>
-                  {isItAssistant ? (
-                    /* IT Assistant: Locked to self - read only */
-                    <div className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-slate-50 text-slate-700 flex items-center gap-2 cursor-not-allowed">
-                      <div className="w-5 h-5 rounded-full bg-blue-100 text-blue-700 font-bold flex items-center justify-center text-[9px]">
-                        {user?.displayName?.[0] || 'A'}
-                      </div>
-                      <span className="font-medium">{user?.displayName || 'Myself'}</span>
-                      <span className="text-[10px] text-slate-400 ml-auto">(IT Assistant - Myself)</span>
-                    </div>
-                  ) : (
-                    /* IT Manager / SysAdmin: Choose from real DB agents */
-                    <select
-                      value={newAssignedToId}
-                      onChange={(e) => setNewAssignedToId(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                    >
-                      {agents.map((a) => (
-                        <option key={a.id} value={a.id}>
-                          {a.label || `${a.displayName} (${a.role})`}
-                        </option>
-                      ))}
-                    </select>
-                  )}
+                  <label className="block text-slate-700 font-semibold mb-1">
+                    Start Date <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={newStartDate}
+                    onChange={(e) => {
+                      const nextStart = e.target.value;
+                      setNewStartDate(nextStart);
+                      if (newEndDate && nextStart && newEndDate < nextStart) {
+                        setNewEndDate(nextStart);
+                      }
+                    }}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
                 </div>
 
                 <div>
-                  <label className="block text-slate-700 font-semibold mb-1">Scheduled Date</label>
+                  <label className="block text-slate-700 font-semibold mb-1">
+                    End Date <span className="text-red-500">*</span>
+                  </label>
                   <input
                     type="date"
-                    value={newDueDate}
-                    onChange={(e) => setNewDueDate(e.target.value)}
+                    required
+                    min={newStartDate}
+                    value={newEndDate}
+                    onChange={(e) => setNewEndDate(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
@@ -1200,7 +1231,9 @@ function TaskColumn({
                   </div>
 
                   <span className="text-slate-400">
-                    {task.dueDate}
+                    {task.startDate && task.endDate && task.startDate !== task.endDate
+                      ? `${task.startDate} → ${task.endDate}`
+                      : task.startDate || task.endDate || task.dueDate}
                   </span>
                 </div>
 

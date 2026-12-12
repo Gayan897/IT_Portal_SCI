@@ -287,6 +287,8 @@ export interface DailyTask {
   createdById: string;
   createdByName: string;
   createdByEmail?: string;
+  startDate?: string;
+  endDate?: string;
   dueDate: string;
   checklist?: ChecklistItem[];
   completionNotes?: string | null;
