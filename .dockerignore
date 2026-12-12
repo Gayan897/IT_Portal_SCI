@@ -1,0 +1,16 @@
+**/node_modules
+**/dist
+**/.env
+**/.env.*
+!backend/.env.example
+**/serviceAccountKey.json
+firebase-service-account.json
+.git
+.github
+.netlify
+__pycache__
+coverage
+.nyc_output
+*.log
+*.xlsx
+*.tsbuildinfo

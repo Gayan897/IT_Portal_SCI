@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 200" width="100%" height="100%">
+  <defs>
+    <linearGradient id="goldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#D4AF37"/>
+      <stop offset="50%" stop-color="#AA7C11"/>
+      <stop offset="100%" stop-color="#E5C158"/>
+    </linearGradient>
+  </defs>
+  <!-- Background transparent -->
+  <g transform="translate(40, 20)">
+    <!-- W15 Icon / Monogram -->
+    <text x="0" y="110" font-family="'Cinzel', 'Playfair Display', 'Bodoni MT', 'Didot', 'Georgia', serif" font-size="115" font-weight="800" letter-spacing="2" fill="#1A1A1A">W<tspan fill="url(#goldGrad)">15</tspan></text>
+    <!-- Subtitle text -->
+    <text x="5" y="145" font-family="'Inter', 'Montserrat', 'Helvetica Neue', sans-serif" font-size="16" font-weight="600" letter-spacing="10" fill="#666666">HOTELS &amp; RESORTS</text>
+    <line x1="5" y1="124" x2="330" y2="124" stroke="url(#goldGrad)" stroke-width="2" />
+  </g>
+</svg>
+

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 650 200" width="100%" height="100%">
+  <defs>
+    <linearGradient id="blueGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F355C"/>
+      <stop offset="100%" stop-color="#1E6091"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00A86B"/>
+      <stop offset="100%" stop-color="#52B788"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(30, 25)">
+    <!-- Architectural Diamond / Tower Icon -->
+    <g transform="translate(0, 10)">
+      <polygon points="45,0 90,45 45,90 0,45" fill="url(#blueGrad)"/>
+      <polygon points="45,15 75,45 45,75 15,45" fill="#FFFFFF"/>
+      <polygon points="45,25 65,45 45,65 25,45" fill="url(#emeraldGrad)"/>
+      <line x1="45" y1="0" x2="45" y2="90" stroke="#FFFFFF" stroke-width="2"/>
+      <line x1="0" y1="45" x2="90" y2="45" stroke="#FFFFFF" stroke-width="2"/>
+    </g>
+
+    <!-- Company Name Typography -->
+    <g transform="translate(115, 45)">
+      <text x="0" y="24" font-family="'Inter', 'Montserrat', sans-serif" font-size="28" font-weight="900" letter-spacing="4" fill="#0F355C">LANKA REALTY</text>
+      <text x="0" y="52" font-family="'Inter', 'Montserrat', sans-serif" font-size="16" font-weight="700" letter-spacing="8" fill="#00A86B">DEVELOPMENT</text>
+      <text x="0" y="74" font-family="'Inter', sans-serif" font-size="10" font-weight="600" letter-spacing="3" fill="#888888">PROPERTIES &amp; INFRASTRUCTURE</text>
+    </g>
+  </g>
+</svg>
+

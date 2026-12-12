@@ -1,0 +1,21 @@
+{
+  "name": "itsm-platform",
+  "version": "1.0.0",
+  "private": true,
+  "description": "NEXUS Enterprise ITSM Platform",
+  "scripts": {
+    "dev": "concurrently -n \"backend,frontend\" -c \"blue.bold,green.bold\" \"npm.cmd --prefix backend run start:dev\" \"npm.cmd --prefix frontend run dev\"",
+    "dev:all": "concurrently -n \"backend,portal,admin,hod\" -c \"blue.bold,green.bold,magenta.bold,yellow.bold\" \"npm.cmd --prefix backend run start:dev\" \"npm.cmd --prefix frontend run dev\" \"npm.cmd --prefix frontend run dev:admin\" \"npm.cmd --prefix frontend run dev:hod\"",
+    "dev:backend": "npm.cmd --prefix backend run start:dev",
+    "dev:frontend": "npm.cmd --prefix frontend run dev",
+    "dev:admin": "npm.cmd --prefix frontend run dev:admin",
+    "dev:hod": "npm.cmd --prefix frontend run dev:hod",
+    "seed": "npm.cmd --prefix backend run seed",
+    "build": "npm.cmd --prefix backend run build && npm.cmd --prefix frontend run build",
+    "start": "node backend/dist/main"
+  },
+  "devDependencies": {
+    "concurrently": "^10.0.7",
+    "mammoth": "^1.13.0"
+  }
+}
