@@ -106,13 +106,15 @@ export function ZammadSecondaryPanel() {
       await markAsRead(n.id);
     }
 
-    if (n.type === 'HR_ONBOARDING_SUBMISSION' || n.referenceType === 'staff-directory') {
+    if (n.type === 'HR_ONBOARDING_AUTHORIZED' || n.referenceType === 'staff-directory') {
       openTab({
         id: 'staff-directory',
         type: 'staff-directory',
         label: 'Staff & Asset Directory',
       });
     } else if (
+      n.type === 'HR_ONBOARDING_SUBMISSION' ||
+      n.type === 'HR_ONBOARDING_CERTIFIED' ||
       n.type === 'HR_ONBOARDING_ADMITTED' ||
       n.type === 'HR_ONBOARDING_REJECTED' ||
       n.referenceType === 'hr-onboarding'
@@ -186,7 +188,7 @@ export function ZammadSecondaryPanel() {
         className="fixed inset-0 bg-slate-950/60 backdrop-blur-[1px] z-40 md:hidden"
         onClick={() => setSidebarPanel(null)}
       />
-      <aside className="fixed inset-y-0 left-0 z-50 w-[85vw] max-w-[300px] md:static md:w-64 md:z-30 bg-slate-900 border-r border-slate-800 flex flex-col flex-shrink-0 select-none transition-all duration-200 shadow-2xl md:shadow-none">
+      <aside className="fixed inset-y-0 left-0 z-50 w-[85vw] max-w-[300px] h-[100dvh] md:h-full md:static md:w-64 md:z-30 bg-slate-900 border-r border-slate-800 flex flex-col flex-shrink-0 select-none transition-all duration-200 shadow-2xl md:shadow-none">
       {/* Panel Header */}
       <div className="h-12 px-4 border-b border-slate-800 flex items-center justify-between text-slate-200">
         <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">

@@ -1255,7 +1255,7 @@ export function DashboardPage() {
 
         {/* Live Active Stream Table */}
         <Card className="lg:col-span-2">
-          <CardHeader className="flex justify-between items-center">
+          <CardHeader className="flex flex-wrap justify-between items-center gap-2">
             <CardTitle className="text-xs font-bold flex items-center gap-2 uppercase tracking-wider text-slate-600">
               <Ticket className="w-4 h-4 text-blue-600" />
               Live Operational Queue Stream
@@ -1276,7 +1276,7 @@ export function DashboardPage() {
             </button>
           </CardHeader>
           <CardContent className="p-0 overflow-x-auto">
-            <table className="w-full text-left border-collapse">
+            <table className="w-full min-w-[600px] text-left border-collapse">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-[10px] font-semibold text-slate-500 uppercase tracking-wider">
                   <th className="py-2 px-4">Ticket</th>

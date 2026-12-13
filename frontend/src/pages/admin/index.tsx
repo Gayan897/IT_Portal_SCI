@@ -860,7 +860,7 @@ Steradian Capital IT Administration`;
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2 mb-1">
+          <div className="flex items-center gap-2 flex-wrap mb-1">
             <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-purple-950 text-purple-300 border border-purple-800 font-semibold">
               IT MANAGEMENT CONSOLE • PORT 5174
             </span>
@@ -1313,7 +1313,7 @@ Steradian Capital IT Administration`;
                 </div>
               ) : (
                 <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
+                  <table className="w-full min-w-[640px] text-left text-xs">
                     <thead className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-100">
                       <tr>
                         <th className="py-2.5 px-3">Company</th>
@@ -1430,7 +1430,7 @@ Steradian Capital IT Administration`;
                   No company email credentials dispatched yet. Register an HOD above to generate dispatch records.
                 </div>
               ) : (
-                <table className="w-full text-left text-xs">
+                <table className="w-full min-w-[640px] text-left text-xs">
                   <thead className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-100">
                     <tr>
                       <th className="py-2.5 px-4">Recipient</th>
@@ -1564,7 +1564,7 @@ Steradian Capital IT Administration`;
           </div>
 
           <CardContent className="p-0 overflow-x-auto">
-            <table className="w-full text-left text-xs">
+            <table className="w-full min-w-[640px] text-left text-xs">
               <thead className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-100">
                 <tr>
                   <th className="py-2.5 px-4">User</th>

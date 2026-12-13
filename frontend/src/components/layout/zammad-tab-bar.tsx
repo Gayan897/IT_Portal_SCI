@@ -134,6 +134,7 @@ export function ZammadTabBar() {
 
   const handleSelectSearchResult = (type: 'ticket' | 'kb', item: any) => {
     setSearchOpen(false);
+    setMobileSearchOpen(false);
     setSearchQuery('');
     if (type === 'ticket') {
       openTab({

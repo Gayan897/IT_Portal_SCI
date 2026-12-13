@@ -120,8 +120,10 @@ export function AdminAssetsInventoryPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [viewMode, setViewMode] = useState<ViewMode>('all');
 
-  // Default to clear Table View per user request, with Maximized Cards toggle available
-  const [assetViewLayout, setAssetViewLayout] = useState<'table' | 'cards'>('table');
+  // Default to Table View on desktop and Card View on mobile for readability
+  const [assetViewLayout, setAssetViewLayout] = useState<'table' | 'cards'>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 768 ? 'cards' : 'table',
+  );
   const [employeeViewLayout, setEmployeeViewLayout] = useState<'cards' | 'table'>('cards');
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
@@ -1840,8 +1842,8 @@ export function AdminAssetsInventoryPage() {
                 })}
               </div>
             ) : (
-              <div>
-                <table className="w-full text-left border-collapse text-xs">
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[820px] text-left border-collapse text-xs">
                   <thead>
                     <tr className="bg-slate-100 text-slate-700 border-b border-slate-200 font-bold uppercase text-[10px] tracking-wider">
                       <th className="py-2.5 px-3 w-[17%]">

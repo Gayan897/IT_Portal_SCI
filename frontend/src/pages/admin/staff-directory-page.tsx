@@ -1151,7 +1151,7 @@ export function StaffDirectoryPage() {
           </div>
         </Card>
 
-        <Card className="p-3.5 bg-white border border-slate-200/80 shadow-xs">
+        <Card className="col-span-2 sm:col-span-1 p-3.5 bg-white border border-slate-200/80 shadow-xs">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-semibold text-indigo-600 uppercase tracking-wider">Deployed Assets</span>
             <div className="w-7 h-7 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
@@ -1375,8 +1375,8 @@ export function StaffDirectoryPage() {
           </div>
         )}
 
-        {/* Table Content */}
-        <CardContent className="p-0 overflow-x-auto">
+        {/* Table / Mobile Card Content */}
+        <CardContent className="p-0">
           {filteredStaff.length === 0 ? (
             <div className="p-12 text-center">
               <UserX className="w-10 h-10 text-slate-300 mx-auto mb-2" />
@@ -1384,7 +1384,76 @@ export function StaffDirectoryPage() {
               <p className="text-[11px] text-slate-400 mt-1">Try clearing your search query or selecting &quot;All Companies&quot;.</p>
             </div>
           ) : (
-            <table className="w-full min-w-[880px] lg:min-w-0 table-fixed text-left text-xs">
+            <>
+              {/* Mobile Card List (< md) */}
+              <div className="md:hidden divide-y divide-slate-100">
+                {filteredStaff.map((staff) => (
+                  <div
+                    key={staff.id}
+                    onClick={() => handleSelectStaff(staff)}
+                    className={`p-3.5 space-y-2 text-xs cursor-pointer transition-colors ${
+                      staff.isDepartmentHod
+                        ? 'bg-amber-50/45 border-l-4 border-l-amber-500'
+                        : staff.isDirector
+                        ? 'bg-indigo-50/35 border-l-4 border-l-indigo-500'
+                        : 'hover:bg-blue-50/30'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div
+                          className={`w-8 h-8 rounded-full font-bold flex items-center justify-center text-xs border shrink-0 ${
+                            staff.isDepartmentHod
+                              ? 'bg-amber-100 text-amber-900 border-amber-400'
+                              : 'bg-slate-100 text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          {staff.isDepartmentHod ? (
+                            <Award className="w-4 h-4 text-amber-700" />
+                          ) : (
+                            staff.name?.[0] || 'S'
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="font-bold text-slate-900 truncate">{staff.name}</p>
+                          <p className="text-[11px] text-slate-500 truncate">{staff.designation || 'Staff Member'}</p>
+                        </div>
+                      </div>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 shrink-0">
+                        {staff.assignedAssets?.length || 0} asset{(staff.assignedAssets?.length || 0) === 1 ? '' : 's'}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600">
+                      <span>
+                        <strong>{staff.company || 'SCI'}</strong> • {staff.department || 'General'}
+                      </span>
+                      {staff.epfNo && staff.epfNo !== '-' && (
+                        <span className="font-mono text-slate-500">EPF: {staff.epfNo}</span>
+                      )}
+                      {staff.linkedUser?.isActive ? (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">
+                          Active Account
+                        </span>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">
+                          No Login Yet
+                        </span>
+                      )}
+                    </div>
+
+                    {staff.assignedHod && staff.assignedHod !== '-' && (
+                      <p className="text-[10px] text-amber-800 truncate">
+                        HOD: <strong>{staff.assignedHod}</strong>
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {/* Desktop Table (>= md) */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full min-w-[880px] lg:min-w-0 table-fixed text-left text-xs">
               <thead className="bg-slate-50/80 text-slate-500 font-semibold border-b border-slate-200/80">
                 <tr>
                   <th className="py-2.5 px-3 w-[23%]">Staff Member</th>
@@ -1685,6 +1754,8 @@ export function StaffDirectoryPage() {
                 ))}
               </tbody>
             </table>
+              </div>
+            </>
           )}
         </CardContent>
       </Card>
