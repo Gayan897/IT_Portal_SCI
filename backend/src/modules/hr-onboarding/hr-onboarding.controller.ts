@@ -11,10 +11,12 @@ export class HrOnboardingController {
   constructor(private readonly hrOnboardingService: HrOnboardingService) {}
 
   @Get('access')
-  @ApiOperation({ summary: 'Check if current user is authorized for HR Onboarding portal' })
+  @ApiOperation({ summary: 'Check if current user is authorized for HR Onboarding workflow and get role' })
   async checkAccess(@CurrentUser() currentUser: any) {
+    const hrRole = await this.hrOnboardingService.getUserHrRole(currentUser);
     return {
-      authorized: await this.hrOnboardingService.isAuthorizedUser(currentUser),
+      authorized: hrRole !== 'NONE',
+      hrRole,
     };
   }
 
@@ -39,20 +41,40 @@ export class HrOnboardingController {
   }
 
   @Get()
-  @ApiOperation({ summary: 'List all HR onboarding admissions (HR team & Admins)' })
+  @ApiOperation({ summary: 'List all HR onboarding admissions (HR Enterers, Certifiers, HOD HR & IT Admins)' })
   async list(@CurrentUser() currentUser: any) {
     return this.hrOnboardingService.listSubmissions(currentUser);
   }
 
   @Post()
-  @ApiOperation({ summary: 'Submit a new member for onboarding review (duplicate-protected)' })
+  @ApiOperation({ summary: 'Enter and submit a new member for HR certification (Enterer role)' })
   async create(@Body() body: any, @CurrentUser() currentUser: any) {
     return this.hrOnboardingService.createSubmission(body, currentUser);
   }
 
+  @Post(':id/certify')
+  @ApiOperation({ summary: 'Certify an HR onboarding submission and forward to HOD HR (Certifier role)' })
+  async certify(
+    @Param('id') id: string,
+    @Body() body: { certifyNotes?: string },
+    @CurrentUser() currentUser: any,
+  ) {
+    return this.hrOnboardingService.certifySubmission(id, currentUser, body?.certifyNotes);
+  }
+
+  @Post(':id/authorize')
+  @ApiOperation({ summary: 'Authorize a certified HR onboarding submission and forward to IT Admin (HOD HR)' })
+  async authorize(
+    @Param('id') id: string,
+    @Body() body: { authorizeNotes?: string },
+    @CurrentUser() currentUser: any,
+  ) {
+    return this.hrOnboardingService.authorizeSubmission(id, currentUser, body?.authorizeNotes);
+  }
+
   @Post(':id/admit')
   @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER)
-  @ApiOperation({ summary: 'Review and admit a new member into Corporate Staff Directory' })
+  @ApiOperation({ summary: 'Review and admit an authorized member into Corporate Staff Directory (IT Admin)' })
   async admit(
     @Param('id') id: string,
     @Body() body: any,
@@ -62,8 +84,7 @@ export class HrOnboardingController {
   }
 
   @Post(':id/reject')
-  @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER)
-  @ApiOperation({ summary: 'Return or reject an HR onboarding submission' })
+  @ApiOperation({ summary: 'Return or reject an HR onboarding submission at the active review stage' })
   async reject(
     @Param('id') id: string,
     @Body() body: { reviewNotes?: string },

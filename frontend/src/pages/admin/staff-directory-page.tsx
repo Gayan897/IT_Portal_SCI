@@ -229,7 +229,10 @@ export function StaffDirectoryPage() {
     refreshAll();
     const s = getSocket();
     const onNotif = (payload: any) => {
-      if (payload?.type === 'HR_ONBOARDING_SUBMISSION') {
+      if (
+        payload?.type === 'HR_ONBOARDING_AUTHORIZED' ||
+        payload?.type === 'HR_ONBOARDING_SUBMISSION'
+      ) {
         fetchHrSubmissions();
       }
     };
@@ -883,16 +886,27 @@ export function StaffDirectoryPage() {
     setReviewError(null);
     try {
       setIsProcessingReview(true);
-      await api.post(`/hr-onboarding/${reviewingSubmission.id}/admit`, {
+      const res = await api.post(`/hr-onboarding/${reviewingSubmission.id}/admit`, {
         ...reviewForm,
         reviewNotes,
       });
+      const admittedStaff = res.data?.staffEntry;
       setAdmitBannerMsg(
-        `Admitted "${reviewForm.name}" into the Corporate Staff & Asset Directory!`,
+        `Admitted "${reviewForm.name}" into the Corporate Staff & Asset Directory! You can now assign IT assets below.`,
       );
       setReviewingSubmission(null);
       setReviewForm(null);
       await Promise.all([fetchDirectoryOverrides(), fetchHrSubmissions(), fetchUsers()]);
+      if (admittedStaff) {
+        handleSelectStaff({
+          ...admittedStaff,
+          assignedAssets: [],
+          linkedUser: null,
+        });
+        setAssignSuccess(
+          `Admitted "${admittedStaff.name}"! Select available IT assets below to assign them.`,
+        );
+      }
       window.dispatchEvent(new CustomEvent('sci:notifications-updated'));
     } catch (err: any) {
       const msg = err?.response?.data?.message || err?.message || 'Failed to admit employee.';
@@ -926,7 +940,10 @@ export function StaffDirectoryPage() {
   };
 
   const pendingHrSubmissions = useMemo(
-    () => hrSubmissions.filter((s) => s.status === 'PENDING_REVIEW'),
+    () =>
+      hrSubmissions.filter(
+        (s) => s.status === 'PENDING_ADMIN_REVIEW' || s.status === 'PENDING_REVIEW',
+      ),
     [hrSubmissions],
   );
 
@@ -1006,10 +1023,10 @@ export function StaffDirectoryPage() {
               </div>
               <div>
                 <h3 className="text-xs font-bold text-amber-950 uppercase tracking-wider">
-                  New Employee Onboarding Notification ({pendingHrSubmissions.length} Pending Review)
+                  New Employee Onboarding Notification ({pendingHrSubmissions.length} Authorized &amp; Ready)
                 </h3>
                 <p className="text-[11px] text-amber-800">
-                  Submitted by HR Onboarding team for Admin verification before admitting into the Corporate Staff Directory.
+                  Entered by HR, certified, and authorized by HOD HR (Dilini). Review &amp; admit to assign IT assets.
                 </p>
               </div>
             </div>
@@ -1043,9 +1060,23 @@ export function StaffDirectoryPage() {
                   </div>
                   <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-500">
                     <span>
-                      Reported by <strong className="text-slate-700">{sub.submittedByName}</strong> (HR) •{' '}
-                      {sub.submittedAt ? new Date(sub.submittedAt).toLocaleString() : ''}
+                      Entered by <strong className="text-slate-700">{sub.submittedByName}</strong>
+                      {sub.certifiedByName ? (
+                        <>
+                          {' '}→ Certified by <strong className="text-purple-700">{sub.certifiedByName}</strong>
+                        </>
+                      ) : null}
+                      {sub.authorizedByName ? (
+                        <>
+                          {' '}→ Authorized by <strong className="text-amber-700">{sub.authorizedByName}</strong>
+                        </>
+                      ) : null}
                     </span>
+                    {Array.isArray(sub.equipmentNeeded) && sub.equipmentNeeded.length > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-semibold">
+                        Needs: {sub.equipmentNeeded.join(', ')}
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -2465,12 +2496,22 @@ export function StaffDirectoryPage() {
           <div className="bg-white rounded-2xl w-full max-w-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92vh]">
             <div className="px-6 py-4 border-b border-slate-100 bg-amber-50/70 flex items-center justify-between">
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-200 text-amber-950 border border-amber-300">
                     HR ONBOARDING REVIEW
                   </span>
                   <span className="text-[11px] text-slate-600">
-                    Submitted by <strong>{reviewingSubmission.submittedByName}</strong>
+                    Entered by <strong>{reviewingSubmission.submittedByName}</strong>
+                    {reviewingSubmission.certifiedByName ? (
+                      <>
+                        {' '}• Certified by <strong>{reviewingSubmission.certifiedByName}</strong>
+                      </>
+                    ) : null}
+                    {reviewingSubmission.authorizedByName ? (
+                      <>
+                        {' '}• Authorized by <strong>{reviewingSubmission.authorizedByName}</strong>
+                      </>
+                    ) : null}
                   </span>
                 </div>
                 <h3 className="text-base font-bold text-slate-900 mt-1">
@@ -2487,12 +2528,30 @@ export function StaffDirectoryPage() {
             </div>
 
             <form onSubmit={handleAdmitSubmission} className="p-6 overflow-y-auto space-y-4 text-xs">
-              {reviewingSubmission.notes && (
+              {(reviewingSubmission.notes ||
+                (Array.isArray(reviewingSubmission.equipmentNeeded) &&
+                  reviewingSubmission.equipmentNeeded.length > 0)) && (
                 <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200 space-y-1.5 text-[11px]">
-                  <div>
-                    <strong className="text-blue-950">HR Notes:</strong>{' '}
-                    <span className="text-slate-700">{reviewingSubmission.notes}</span>
-                  </div>
+                  {Array.isArray(reviewingSubmission.equipmentNeeded) &&
+                    reviewingSubmission.equipmentNeeded.length > 0 && (
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <strong className="text-blue-950">Requested IT Equipment:</strong>
+                        {reviewingSubmission.equipmentNeeded.map((eq: string) => (
+                          <span
+                            key={eq}
+                            className="px-2 py-0.5 rounded bg-white border border-blue-200 text-blue-800 font-semibold"
+                          >
+                            {eq}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  {reviewingSubmission.notes && (
+                    <div>
+                      <strong className="text-blue-950">HR Notes:</strong>{' '}
+                      <span className="text-slate-700">{reviewingSubmission.notes}</span>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2663,7 +2722,7 @@ export function StaffDirectoryPage() {
                     className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
                   >
                     <CheckCircle2 className="w-3.5 h-3.5 mr-1.5" />
-                    Admit Employee to Staff
+                    Admit &amp; Assign IT Assets
                   </Button>
                 </div>
               </div>

@@ -71,9 +71,11 @@ export function AppLayout() {
   const handleOpenToast = async (n: AppNotification) => {
     await markAsRead(n.id);
     dismissToast();
-    if (n.type === 'HR_ONBOARDING_SUBMISSION' || n.referenceType === 'staff-directory') {
+    if (n.type === 'HR_ONBOARDING_AUTHORIZED' || n.referenceType === 'staff-directory') {
       openTab({ id: 'staff-directory', type: 'staff-directory', label: 'Staff & Asset Directory' });
     } else if (
+      n.type === 'HR_ONBOARDING_SUBMISSION' ||
+      n.type === 'HR_ONBOARDING_CERTIFIED' ||
       n.type === 'HR_ONBOARDING_ADMITTED' ||
       n.type === 'HR_ONBOARDING_REJECTED' ||
       n.referenceType === 'hr-onboarding'

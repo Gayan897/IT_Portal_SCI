@@ -49,12 +49,13 @@ import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useAuthStore } from '../../stores/auth.store';
 import { getDepartmentInfo } from '../../data/company-departments';
 import staffDirectoryData from '../../data/staff-directory.json';
-import { isHrOnboardingAuthorized } from '../../data/hr-onboarding-config';
+import { getHrOnboardingRole, isHrOnboardingAuthorized } from '../../data/hr-onboarding-config';
 
 export function DashboardPage() {
   const { openTab } = useWorkspaceStore();
   const { user } = useAuthStore();
   const isEmployee = user?.role === 'EMPLOYEE';
+  const hrOnboardingRole = getHrOnboardingRole(user);
   const canAccessHrOnboarding = isHrOnboardingAuthorized(user);
   const isHod = user?.role === 'HOD';
   const isItManager = user?.role === 'IT_MANAGER';
@@ -197,6 +198,46 @@ export function DashboardPage() {
             <strong>Confidential Department Sandbox:</strong> You are strictly isolated to data for <strong>{user?.departmentName} ({user?.company})</strong>. Assets and requests from other departments are hidden.
           </span>
         </div>
+
+        {/* HR Onboarding Authorization Card (Dilini - HOD HR) */}
+        {canAccessHrOnboarding && (
+          <div className="bg-gradient-to-r from-amber-50 via-emerald-50 to-teal-50 border-2 border-emerald-200 rounded-2xl p-4 sm:p-5 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="flex items-start sm:items-center gap-3.5">
+              <div className="w-11 h-11 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                <UserPlus className="w-5 h-5" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full border border-emerald-300">
+                    HR Onboarding • HOD Authorization
+                  </span>
+                  <span className="text-[11px] text-emerald-900/80 font-medium">
+                    Enterers (Anuki, Chenuki, Shavinda) → Certifiers (Ruchini, Kavindu) → HOD HR (Dilini)
+                  </span>
+                </div>
+                <h3 className="text-sm sm:text-base font-bold text-slate-900 mt-1">
+                  Authorize Certified New Employee Onboarding
+                </h3>
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  Review HR-certified new joiners and authorize them for IT Admin Staff Directory admission and IT asset assignment.
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={() =>
+                openTab({
+                  id: 'hr-onboarding',
+                  type: 'hr-onboarding',
+                  label: 'HR Onboarding',
+                })
+              }
+              className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-sm flex items-center gap-2 shrink-0 transition-colors"
+            >
+              <UserPlus className="w-4 h-4" />
+              <span>Open HR Onboarding</span>
+            </button>
+          </div>
+        )}
 
         {/* Executive Stat Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
@@ -622,7 +663,7 @@ export function DashboardPage() {
           </div>
         </div>
 
-        {/* HR Onboarding Card (Only for Anuki, Chenuki, Imalka) */}
+        {/* HR Onboarding Card (Enterers: Anuki, Chenuki, Shavinda | Certifiers: Ruchini, Kavindu) */}
         {canAccessHrOnboarding && (
           <div className="bg-gradient-to-r from-emerald-50 to-teal-50 border-2 border-emerald-200 rounded-2xl p-4 sm:p-5 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div className="flex items-start sm:items-center gap-3.5">
@@ -632,17 +673,23 @@ export function DashboardPage() {
               <div>
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full border border-emerald-300">
-                    HR Onboarding Desk
+                    {hrOnboardingRole === 'CERTIFIER'
+                      ? 'HR Onboarding • Certifier Queue'
+                      : 'HR Onboarding • Data Entry'}
                   </span>
                   <span className="text-[11px] text-emerald-800/80 font-medium">
-                    Shared with Anuki • Chenuki • Imalka
+                    Enterers: Anuki, Chenuki, Shavinda • Certifiers: Ruchini, Kavindu • Authorizer: Dilini (HOD HR)
                   </span>
                 </div>
                 <h3 className="text-sm sm:text-base font-bold text-slate-900 mt-1">
-                  Report &amp; Admit New Employee Onboarding
+                  {hrOnboardingRole === 'CERTIFIER'
+                    ? 'Certify New Employee Onboarding Submissions'
+                    : 'Report & Submit New Employee Onboarding'}
                 </h3>
                 <p className="text-[11px] text-slate-600 mt-0.5">
-                  Submit full new-joiner details directly to IT Admin for Corporate Staff Directory admission. Duplicate entries are automatically blocked across all 3 HR coordinators.
+                  {hrOnboardingRole === 'CERTIFIER'
+                    ? 'Verify new joiner details entered by HR coordinators and certify them for HOD HR (Dilini) authorization.'
+                    : 'Enter new joiner details to send for HR certification (Ruchini / Kavindu), HOD HR authorization (Dilini), and IT Admin asset assignment.'}
                 </p>
               </div>
             </div>
@@ -657,7 +704,7 @@ export function DashboardPage() {
               className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-sm flex items-center gap-2 shrink-0 transition-colors"
             >
               <UserPlus className="w-4 h-4" />
-              <span>Admit New Member</span>
+              <span>{hrOnboardingRole === 'CERTIFIER' ? 'Review & Certify' : 'Open HR Onboarding'}</span>
             </button>
           </div>
         )}
