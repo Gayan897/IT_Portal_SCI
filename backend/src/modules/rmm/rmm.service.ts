@@ -2428,7 +2428,7 @@ Write-Host "SCI RMM Check-in OK ($($env:COMPUTERNAME)) -> Status: $($resp.data.s
     const base = serverOrigin.replace(/\/+$/, '');
     const agentBody = this.buildWindowsAgentScript(base, settings.enrollmentKey, opts);
 
-    return `# Steradian Capital RMM — Silent Windows Installer v1.2.2 (Deploy to Employee & HOD PCs/Laptops)
+    return `# Steradian Capital RMM — Silent Windows Installer v1.3.1 (Deploy to Employee & HOD PCs/Laptops)
 # Installs background agent & runs every 1 minute reliably (works both with and without Admin elevation).
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -2436,6 +2436,8 @@ $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 $InstallDir = if ($IsAdmin) { "C:\\ProgramData\\SCI-RMM" } else { Join-Path $env:LOCALAPPDATA "SCI-RMM" }
 $AgentFile  = Join-Path $InstallDir "sci-rmm-agent.ps1"
 $TaskName   = "SCI-RMM-Agent"
+$PsExe      = Join-Path $PSHOME "powershell.exe"
+if (-not (Test-Path $PsExe)) { $PsExe = "$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" }
 
 if (-not (Test-Path $InstallDir)) {
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
@@ -2445,32 +2447,44 @@ if (-not (Test-Path $InstallDir)) {
 ${agentBody}
 '@ | Set-Content -Path $AgentFile -Encoding UTF8
 
-# Clean up any prior broken Scheduled Task definition before registering fresh 1-minute task
-schtasks.exe /Delete /TN $TaskName /F 2>$null | Out-Null
+# Safely remove any prior scheduled task without failing if none exists
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+cmd.exe /c "schtasks /Delete /TN \`"$TaskName\`" /F >nul 2>&1" | Out-Null
+$ErrorActionPreference = $prevEap
 
-$TaskCmd = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"$AgentFile\`""
-if ($IsAdmin) {
-  schtasks.exe /Create /TN $TaskName /TR $TaskCmd /SC MINUTE /MO 1 /RU SYSTEM /RL HIGHEST /F | Out-Null
-  try {
-    $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-    $t.Settings.AllowStartIfOnBatteries = $true
-    $t.Settings.DontStopIfGoingOnBatteries = $true
-    $t.Settings.StartWhenAvailable = $true
-    Set-ScheduledTask $t | Out-Null
-  } catch {}
-} else {
-  schtasks.exe /Create /TN $TaskName /TR $TaskCmd /SC MINUTE /MO 1 /F | Out-Null
-  try {
-    $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-    $t.Settings.AllowStartIfOnBatteries = $true
-    $t.Settings.DontStopIfGoingOnBatteries = $true
-    $t.Settings.StartWhenAvailable = $true
-    Set-ScheduledTask $t | Out-Null
-  } catch {}
+$Registered = $false
+try {
+  $Action = New-ScheduledTaskAction -Execute $PsExe -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"$AgentFile\`""
+  $TriggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+  $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+  if ($IsAdmin) {
+    $TriggerBoot = New-ScheduledTaskTrigger -AtStartup
+    $Principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger @($TriggerRepeat, $TriggerBoot) -Principal $Principal -Settings $Settings -Force | Out-Null
+  } else {
+    Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $TriggerRepeat -Settings $Settings -Force | Out-Null
+  }
+  $Registered = $true
+} catch {
+  $Registered = $false
+}
+
+if (-not $Registered) {
+  $TaskTr = "\`"$PsExe\`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"$AgentFile\`""
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  if ($IsAdmin) {
+    cmd.exe /c "schtasks /Create /TN \`"$TaskName\`" /TR \`"$($TaskTr -replace '"','\\"')\`" /SC MINUTE /MO 1 /RU SYSTEM /RL HIGHEST /F"
+  } else {
+    cmd.exe /c "schtasks /Create /TN \`"$TaskName\`" /TR \`"$($TaskTr -replace '"','\\"')\`" /SC MINUTE /MO 1 /F"
+  }
+  $ErrorActionPreference = $prevEap
 }
 
 # Execute immediate first check-in and start Scheduled Task
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File $AgentFile
+& $PsExe -NoProfile -ExecutionPolicy Bypass -File $AgentFile
 try { Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
 Write-Host "SCI RMM Agent installed at '$AgentFile' & checking in every 1 minute as Scheduled Task '$TaskName'."`;
   }
@@ -2551,7 +2565,7 @@ Write-Host "SCI RMM Agent installed at '$AgentFile' & checking in every 1 minute
 
     const ps1Url = `${base}/api/rmm/agent/download/install-agent.ps1?${qs}`;
     const batUrl = `${base}/api/rmm/agent/download/install-agent.bat?${qs}`;
-    const oneLineCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "irm '${ps1Url}' | iex"`;
+    const oneLineCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm '${ps1Url}' | iex"`;
 
     return {
       ownerName: assignedToName,
@@ -2572,7 +2586,7 @@ Write-Host "SCI RMM Agent installed at '$AgentFile' & checking in every 1 minute
 
     const windowsPs1 = this.buildWindowsAgentScript(base, key);
     const windowsInstallerPs1 = await this.buildWindowsInstallerScript(base);
-    const oneLineInstallCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "irm '${base}/api/rmm/agent/download/install-agent.ps1?key=${key}' | iex"`;
+    const oneLineInstallCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm '${base}/api/rmm/agent/download/install-agent.ps1?key=${key}' | iex"`;
     const uninstallPs1 = `# Uninstall SCI RMM Agent
 Unregister-ScheduledTask -TaskName "SCI-RMM-Agent" -Confirm:$false -ErrorAction SilentlyContinue
 Remove-Item -Path "C:\\ProgramData\\SCI-RMM" -Recurse -Force -ErrorAction SilentlyContinue

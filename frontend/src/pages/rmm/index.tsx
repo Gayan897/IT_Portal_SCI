@@ -676,7 +676,7 @@ export function RmmPage() {
         ? `${batBaseUrl}${batBaseUrl.includes('?') ? '&' : '?'}${qs}`
         : batBaseUrl
       : '';
-    const oneLineCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "irm '${downloadUrl}' | iex"`;
+    const oneLineCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm '${downloadUrl}' | iex"`;
     return { downloadUrl, batDownloadUrl, oneLineCmd };
   };
 
