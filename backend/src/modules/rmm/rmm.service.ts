@@ -1179,6 +1179,151 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     return { id: cmdId, ...cmd, ...updates };
   }
 
+  private formatCapacityLabel(gb?: number | null): string {
+    const n = Number(gb || 0);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    if (n >= 900) {
+      const tb = Math.round((n / 1000) * 100) / 100;
+      const cleanTb = tb >= 0.9 && tb <= 1.05 ? '1 TB' : tb >= 1.8 && tb <= 2.1 ? '2 TB' : `${tb} TB`;
+      return `${cleanTb} (${n} GB)`;
+    }
+    return `${n} GB`;
+  }
+
+  private buildRmmAssetFields(dev: any, existingAsset?: any) {
+    const drives: RmmDriveInfo[] = Array.isArray(dev.drives) ? dev.drives : [];
+    const physicalDisks: any[] = Array.isArray(dev.physicalDisks) ? dev.physicalDisks : [];
+    const swCount =
+      dev.softwareCount ??
+      (Array.isArray(dev.softwareInventory) ? dev.softwareInventory.length : 0);
+
+    const isSsdDisk = (d: any) => {
+      const media = String(d?.mediaType || '').toUpperCase();
+      const bus = String(d?.busType || '').toUpperCase();
+      const name = String(d?.friendlyName || '').toUpperCase();
+      return media === 'SSD' || bus === 'NVME' || name.includes('SSD') || name.includes('NVME');
+    };
+    const isHddDisk = (d: any) => {
+      const media = String(d?.mediaType || '').toUpperCase();
+      return media === 'HDD';
+    };
+
+    const ssdDisks = physicalDisks.filter(isSsdDisk);
+    const hddDisks = physicalDisks.filter(isHddDisk);
+    const otherPhysicalDisks = physicalDisks.filter((d) => !isSsdDisk(d) && !isHddDisk(d));
+
+    const formatPhysicalList = (list: any[], fallbackType: string) =>
+      list
+        .map((d) => {
+          const cap = this.formatCapacityLabel(d.sizeGb);
+          const bus = d.busType && d.busType !== 'Unknown' ? ` ${d.busType}` : '';
+          const typeTag =
+            d.mediaType && d.mediaType !== 'Unspecified' ? ` ${d.mediaType}` : ` ${fallbackType}`;
+          const namePart = d.friendlyName ? ` - ${d.friendlyName}` : '';
+          return `${cap}${bus}${typeTag}${namePart}`.trim();
+        })
+        .filter(Boolean)
+        .join(' + ');
+
+    const drivePartitionsSummary = drives
+      .map((dr) => `${dr.drive} ${dr.freeGb} GB free / ${dr.totalGb} GB`)
+      .join(' | ');
+
+    let ssd = '';
+    if (ssdDisks.length > 0) {
+      ssd = formatPhysicalList(ssdDisks, 'SSD');
+    } else if (otherPhysicalDisks.length > 0 && hddDisks.length === 0) {
+      ssd = formatPhysicalList(otherPhysicalDisks, 'Drive');
+    } else if (drives.length > 0) {
+      const sysDrive = drives.find((d) => d.drive.toUpperCase() === 'C:') || drives[0];
+      ssd = `${this.formatCapacityLabel(sysDrive.totalGb)} (${sysDrive.drive})`;
+    } else if (dev.diskTotalGb) {
+      ssd = this.formatCapacityLabel(dev.diskTotalGb);
+    } else {
+      ssd = existingAsset?.ssd || '';
+    }
+
+    let hdd = '';
+    if (hddDisks.length > 0) {
+      hdd = formatPhysicalList(hddDisks, 'HDD');
+    } else if (otherPhysicalDisks.length > 0 && ssdDisks.length > 0) {
+      hdd = formatPhysicalList(otherPhysicalDisks, 'Disk');
+    } else if (drives.length > 1) {
+      const dataDrives = drives.filter((d) => d.drive.toUpperCase() !== 'C:');
+      hdd = dataDrives
+        .map((d) => `${d.drive} ${this.formatCapacityLabel(d.totalGb)}`)
+        .join(', ');
+    } else if (ssdDisks.length > 0) {
+      hdd = 'N/A (SSD Only)';
+    } else if (dev.diskTotalGb) {
+      hdd = this.formatCapacityLabel(dev.diskTotalGb);
+    } else {
+      hdd = existingAsset?.hdd || '';
+    }
+
+    const storageParts = [ssd ? `SSD: ${ssd}` : '', hdd ? `HDD: ${hdd}` : ''].filter(Boolean);
+    const storage = storageParts.join(' / ');
+
+    const detailsParts = [
+      [dev.manufacturer, dev.model].filter(Boolean).join(' '),
+      dev.osName ? `OS: ${dev.osName}${dev.osVersion ? ` (${dev.osVersion})` : ''}` : '',
+      drivePartitionsSummary ? `Drives: ${drivePartitionsSummary}` : '',
+      dev.ipAddress ? `IP: ${dev.ipAddress}` : '',
+      dev.macAddress ? `MAC: ${dev.macAddress}` : '',
+      swCount > 0 ? `${swCount} Installed Apps` : '',
+    ].filter(Boolean);
+    const details = detailsParts.join(' • ') || existingAsset?.details || '';
+
+    const rmmSyncBlock = [
+      `[RMM Sync • ${dev.hostname || dev.displayName || 'Endpoint'}]`,
+      `Hardware: ${[dev.manufacturer, dev.model].filter(Boolean).join(' ') || 'N/A'}`,
+      `OS: ${dev.osName || 'N/A'}${dev.osVersion ? ` (${dev.osVersion})` : ''}`,
+      `CPU: ${dev.processor || 'N/A'}`,
+      `RAM: ${dev.ramTotalGb ? `${dev.ramTotalGb} GB` : 'N/A'}`,
+      `SSD: ${ssd || 'N/A'} | HDD: ${hdd || 'N/A'}`,
+      drivePartitionsSummary ? `Partitions: ${drivePartitionsSummary}` : '',
+      `Network: IP ${dev.ipAddress || 'N/A'} | MAC ${dev.macAddress || 'N/A'}`,
+      `Logged User: ${dev.loggedInUser || dev.assignedToName || 'N/A'}`,
+      `Installed Software: ${swCount} apps`,
+    ]
+      .filter(Boolean)
+      .join(' | ');
+
+    const prevDesc = String(existingAsset?.description || existingAsset?.notes || '').trim();
+    const syncMarkerIdx = prevDesc.indexOf('[RMM Sync');
+    let description = rmmSyncBlock;
+    if (prevDesc) {
+      const manualPrefix = (syncMarkerIdx >= 0 ? prevDesc.slice(0, syncMarkerIdx) : prevDesc).trim();
+      description = manualPrefix ? `${manualPrefix}\n\n${rmmSyncBlock}` : rmmSyncBlock;
+    }
+
+    return {
+      computerName: dev.hostname || existingAsset?.computerName || '',
+      manufacturer: dev.manufacturer || existingAsset?.manufacturer || '',
+      model: dev.model || existingAsset?.model || '',
+      serialNumber: dev.serialNumber || existingAsset?.serialNumber || '',
+      processor: dev.processor || existingAsset?.processor || '',
+      ram: dev.ramTotalGb ? `${dev.ramTotalGb} GB` : existingAsset?.ram || '',
+      hdd,
+      ssd,
+      storage,
+      details,
+      description,
+      notes: description,
+      osName: dev.osName || existingAsset?.osName || '',
+      osVersion: dev.osVersion || existingAsset?.osVersion || '',
+      ipAddress: dev.ipAddress || existingAsset?.ipAddress || '',
+      macAddress: dev.macAddress || existingAsset?.macAddress || '',
+      drives,
+      physicalDisks,
+      softwareCount: swCount,
+      softwareInventory:
+        Array.isArray(dev.softwareInventory) && dev.softwareInventory.length > 0
+          ? dev.softwareInventory
+          : existingAsset?.softwareInventory || [],
+    };
+  }
+
   async syncDeviceToAsset(deviceId: string) {
     const devRef = this.firebaseService.doc(this.DEVICES_COL, deviceId);
     const devSnap = await devRef.get();
@@ -1208,16 +1353,19 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     const now = new Date().toISOString();
     if (matchedDoc) {
       const assetData: any = matchedDoc.data();
+      const syncedFields = this.buildRmmAssetFields(dev, assetData);
       const updates: any = {
-        computerName: dev.hostname || assetData.computerName || '',
-        processor: dev.processor || assetData.processor || '',
-        ram: dev.ramTotalGb ? `${dev.ramTotalGb} GB` : assetData.ram || '',
-        ssd: dev.diskTotalGb ? `${dev.diskTotalGb} GB` : assetData.ssd || '',
-        model: dev.model || assetData.model || '',
-        serialNumber: dev.serialNumber || assetData.serialNumber || '',
-        osName: dev.osName || assetData.osName || '',
-        ipAddress: dev.ipAddress || assetData.ipAddress || '',
-        macAddress: dev.macAddress || assetData.macAddress || '',
+        ...syncedFields,
+        ...( !assetData.company && dev.company ? { company: dev.company } : {} ),
+        ...( !(assetData.department || assetData.departmentName) && dev.department
+          ? { department: dev.department, departmentName: dev.department }
+          : {} ),
+        ...( !assetData.assignedToName && dev.assignedToName
+          ? {
+              assignedToName: dev.assignedToName,
+              assignedToEmail: dev.assignedToEmail || assetData.assignedToEmail || null,
+            }
+          : {} ),
         rmmDeviceId: dev.id,
         rmmLastSeenAt: dev.lastSeenAt || now,
         updatedAt: now,
@@ -1236,6 +1384,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         action: 'UPDATED_EXISTING_ASSET',
         assetId: matchedDoc.id,
         assetTag: assetData.assetCode || assetData.assetTag || matchedDoc.id,
+        asset: { id: matchedDoc.id, ...assetData, ...updates },
       };
     }
 
@@ -1248,6 +1397,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     });
 
     const newAssetId = this.firebaseService.generateId('assets');
+    const syncedFields = this.buildRmmAssetFields(dev);
     const newAsset = {
       id: newAssetId,
       assetCode: assetTag,
@@ -1269,15 +1419,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
           : dev.deviceType === 'SERVER'
           ? 'SERVER'
           : 'DESKTOP',
-      computerName: dev.hostname || '',
-      model: dev.model || dev.displayName || '',
-      serialNumber: dev.serialNumber || '',
-      processor: dev.processor || '',
-      ram: dev.ramTotalGb ? `${dev.ramTotalGb} GB` : '',
-      ssd: dev.diskTotalGb ? `${dev.diskTotalGb} GB` : '',
-      osName: dev.osName || '',
-      ipAddress: dev.ipAddress || '',
-      macAddress: dev.macAddress || '',
+      ...syncedFields,
       company: dev.company || 'SCI',
       departmentName: dev.department || '',
       department: dev.department || '',
@@ -1305,6 +1447,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       action: 'CREATED_NEW_ASSET',
       assetId: newAssetId,
       assetTag,
+      asset: newAsset,
     };
   }
 
@@ -1508,9 +1651,32 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       ramTotalGb: payload?.ramTotalGb ? Number(payload.ramTotalGb) : prev.ramTotalGb ?? null,
       diskTotalGb: payload?.diskTotalGb ? Number(payload.diskTotalGb) : prev.diskTotalGb ?? null,
       drives,
+      physicalDisks: Array.isArray(payload?.physicalDisks)
+        ? payload.physicalDisks
+            .filter((pd: any) => pd && (pd.friendlyName || pd.sizeGb))
+            .slice(0, 16)
+            .map((pd: any) => ({
+              friendlyName: String(pd.friendlyName || '').trim(),
+              mediaType: String(pd.mediaType || 'Unspecified').trim(),
+              busType: String(pd.busType || 'Unknown').trim(),
+              sizeGb: Number(pd.sizeGb || 0),
+            }))
+        : prev.physicalDisks || [],
       softwareInventory: Array.isArray(payload?.softwareInventory)
-        ? payload.softwareInventory.slice(0, 40)
+        ? payload.softwareInventory
+            .filter((sw: any) => sw && String(sw.name || '').trim())
+            .slice(0, 500)
+            .map((sw: any) => ({
+              name: String(sw.name || '').trim(),
+              version: String(sw.version || '').trim(),
+              publisher: String(sw.publisher || '').trim(),
+              installDate: String(sw.installDate || '').trim(),
+            }))
         : prev.softwareInventory || [],
+      softwareCount: Array.isArray(payload?.softwareInventory)
+        ? payload.softwareInventory.filter((sw: any) => sw && String(sw.name || '').trim())
+            .length
+        : prev.softwareCount ?? (Array.isArray(prev.softwareInventory) ? prev.softwareInventory.length : 0),
       agentVersion: String(payload?.agentVersion || prev.agentVersion || '1.1.0'),
       metrics,
       lastSeenAt: now,
@@ -1731,69 +1897,126 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
   private buildWindowsAgentScript(
     serverBase: string,
     key: string,
-    opts?: { company?: string; department?: string; ownerRole?: string },
+    opts?: {
+      company?: string;
+      department?: string;
+      ownerRole?: string;
+      assignedToName?: string;
+      assignedToEmail?: string;
+    },
   ): string {
-    const company = (opts?.company || 'SCI').replace(/"/g, '');
-    const department = (opts?.department || '').replace(/"/g, '');
-    const ownerRole = (opts?.ownerRole || '').replace(/"/g, '');
+    const clean = (v?: string) => String(v || '').replace(/["`$]/g, '').trim();
+    const company = clean(opts?.company) || 'SCI';
+    const department = clean(opts?.department);
+    const ownerRole = clean(opts?.ownerRole);
+    const assignedToName = clean(opts?.assignedToName);
+    const assignedToEmail = clean(opts?.assignedToEmail).toLowerCase();
 
-    return `# Steradian Capital Persistent RMM Endpoint Agent v1.1.0 (Employee & HOD Laptops/PCs)
+    return `# Steradian Capital Persistent RMM Endpoint Agent v1.2.0 (Employee & HOD Laptops/PCs)
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$ServerUrl  = "${serverBase}/api/rmm/agent/checkin"
-$AgentKey   = "${key}"
-$Company    = "${company}"
-$Department = "${department}"
-$OwnerRole  = "${ownerRole}"
+$ServerUrl       = "${serverBase}/api/rmm/agent/checkin"
+$AgentKey        = "${key}"
+$Company         = "${company}"
+$Department      = "${department}"
+$OwnerRole       = "${ownerRole}"
+$AssignedToName  = "${assignedToName}"
+$AssignedToEmail = "${assignedToEmail}"
 
 $cs   = Get-CimInstance Win32_ComputerSystem
 $os   = Get-CimInstance Win32_OperatingSystem
 $cpu  = Get-CimInstance Win32_Processor | Select-Object -First 1
 $bios = Get-CimInstance Win32_BIOS
-$net  = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike "127.*" -and $_.PrefixOrigin -ne "WellKnown" } | Select-Object -First 1
+$batt = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+$physRamBytes = (Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | Measure-Object -Property Capacity -Sum).Sum
+$net  = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown" } | Select-Object -First 1
 $mac  = (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1).MacAddress
 
 $drives = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
   $t = if ($_.Size -gt 0) { [math]::Round($_.Size / 1GB, 2) } else { 0 }
   $f = if ($_.FreeSpace -gt 0) { [math]::Round($_.FreeSpace / 1GB, 2) } else { 0 }
   $u = if ($_.Size -gt 0) { [math]::Round((($_.Size - $_.FreeSpace) / $_.Size) * 100, 1) } else { 0 }
-  @{ drive = $_.DeviceID; label = "$($_.VolumeName)"; totalGb = $t; freeGb = $f; usedPercent = $u }
+  [PSCustomObject]@{ drive = $_.DeviceID; label = "$($_.VolumeName)"; totalGb = $t; freeGb = $f; usedPercent = $u }
+})
+
+$physicalDisks = @(try {
+  Get-PhysicalDisk -ErrorAction Stop | ForEach-Object {
+    [PSCustomObject]@{
+      friendlyName = "$($_.FriendlyName)".Trim()
+      mediaType    = "$($_.MediaType)".Trim()
+      busType      = "$($_.BusType)".Trim()
+      sizeGb       = if ($_.Size -gt 0) { [math]::Round($_.Size / 1GB, 1) } else { 0 }
+    }
+  }
+} catch {
+  @(Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | ForEach-Object {
+    [PSCustomObject]@{
+      friendlyName = "$($_.Model)".Trim()
+      mediaType    = if ("$($_.Model)" -match 'SSD|NVMe') { 'SSD' } elseif ("$($_.MediaType)" -match 'Fixed') { 'HDD' } else { 'Unspecified' }
+      busType      = "$($_.InterfaceType)".Trim()
+      sizeGb       = if ($_.Size -gt 0) { [math]::Round($_.Size / 1GB, 1) } else { 0 }
+    }
+  })
 })
 
 $sysDrive = $drives | Where-Object { $_.drive -eq "C:" } | Select-Object -First 1
 if (-not $sysDrive -and $drives.Count -gt 0) { $sysDrive = $drives[0] }
 $maxUsedDrive = $drives | Sort-Object usedPercent -Descending | Select-Object -First 1
 
-$ramTotal = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
+$ramTotal = if ($physRamBytes -gt 0) { [math]::Round($physRamBytes / 1GB, 1) } else { [math]::Round($cs.TotalPhysicalMemory / 1GB, 1) }
 $ramUsed  = [math]::Round((($cs.TotalPhysicalMemory - ($os.FreePhysicalMemory * 1KB)) / $cs.TotalPhysicalMemory) * 100, 1)
-$diskTotal = if ($sysDrive) { $sysDrive.totalGb } else { 0 }
+$diskTotal = if ($drives.Count -gt 0) { [math]::Round((($drives | Measure-Object -Property totalGb -Sum).Sum), 1) } elseif ($sysDrive) { $sysDrive.totalGb } else { 0 }
 $diskFree  = if ($maxUsedDrive) { $maxUsedDrive.freeGb } else { 0 }
 $diskUsed  = if ($maxUsedDrive) { $maxUsedDrive.usedPercent } else { 0 }
 $uptimeSec = [int]((Get-Date) - $os.LastBootUpTime).TotalSeconds
+$cpuLoad   = if ($cpu.LoadPercentage -ne $null) { [math]::Round(($cpu.LoadPercentage | Measure-Object -Average).Average, 1) } else { 0 }
+
+# Collect installed Windows software inventory (64-bit, 32-bit & current user apps)
+$regPaths = @(
+  'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+  'HKLM:\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+  'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'
+)
+$softwareList = @(Get-ItemProperty $regPaths -ErrorAction SilentlyContinue |
+  Where-Object { $_.DisplayName -and $_.DisplayName.Trim() -ne '' -and -not $_.SystemComponent } |
+  ForEach-Object {
+    [PSCustomObject]@{
+      name        = $_.DisplayName.Trim()
+      version     = if ($_.DisplayVersion) { $_.DisplayVersion.ToString().Trim() } else { '' }
+      publisher   = if ($_.Publisher) { $_.Publisher.ToString().Trim() } else { '' }
+      installDate = if ($_.InstallDate) { $_.InstallDate.ToString().Trim() } else { '' }
+    }
+  } |
+  Sort-Object name -Unique |
+  Select-Object -First 400)
 
 $body = @{
-  hostname        = $env:COMPUTERNAME
-  deviceType      = if ($cs.PCSystemType -eq 2) { "LAPTOP" } elseif ($os.ProductType -ne 1) { "SERVER" } else { "WORKSTATION" }
-  company         = $Company
-  department      = $Department
-  ownerRole       = $OwnerRole
-  loggedInUser    = $cs.UserName
-  ipAddress       = $net.IPAddress
-  macAddress      = $mac
-  osName          = $os.Caption
-  osVersion       = $os.Version
-  manufacturer    = $cs.Manufacturer
-  model           = $cs.Model
-  serialNumber    = $bios.SerialNumber
-  processor       = $cpu.Name
-  ramTotalGb      = $ramTotal
-  diskTotalGb     = $diskTotal
-  diskFreeGb      = $diskFree
-  drives          = $drives
-  cpuPercent      = [math]::Round(($cpu.LoadPercentage | Measure-Object -Average).Average, 1)
-  ramUsedPercent  = $ramUsed
-  diskUsedPercent = $diskUsed
-  uptimeSeconds   = $uptimeSec
-  agentVersion    = "1.1.0"
+  hostname          = $env:COMPUTERNAME
+  deviceType        = if ($cs.PCSystemType -eq 2 -or $batt) { "LAPTOP" } elseif ($os.ProductType -ne 1) { "SERVER" } else { "WORKSTATION" }
+  company           = $Company
+  department        = $Department
+  ownerRole         = $OwnerRole
+  assignedToName    = $AssignedToName
+  assignedToEmail   = $AssignedToEmail
+  loggedInUser      = $cs.UserName
+  ipAddress         = $net.IPAddress
+  macAddress        = $mac
+  osName            = $os.Caption
+  osVersion         = $os.Version
+  manufacturer      = $cs.Manufacturer
+  model             = $cs.Model
+  serialNumber      = $bios.SerialNumber
+  processor         = if ($cpu.Name) { $cpu.Name.Trim() } else { '' }
+  ramTotalGb        = $ramTotal
+  diskTotalGb       = $diskTotal
+  diskFreeGb        = $diskFree
+  drives            = $drives
+  physicalDisks     = $physicalDisks
+  softwareInventory = $softwareList
+  cpuPercent        = $cpuLoad
+  ramUsedPercent    = $ramUsed
+  diskUsedPercent   = $diskUsed
+  uptimeSeconds     = $uptimeSec
+  agentVersion      = "1.2.1"
 } | ConvertTo-Json -Depth 5
 
 $headers = @{ "x-rmm-key" = $AgentKey; "Content-Type" = "application/json" }
@@ -1834,7 +2057,13 @@ Write-Host "SCI RMM Check-in OK ($($env:COMPUTERNAME)) -> Status: $($resp.data.s
 
   async buildWindowsInstallerScript(
     serverOrigin: string,
-    opts?: { company?: string; department?: string; ownerRole?: string },
+    opts?: {
+      company?: string;
+      department?: string;
+      ownerRole?: string;
+      assignedToName?: string;
+      assignedToEmail?: string;
+    },
   ): Promise<string> {
     const settings = await this.getSettings();
     const base = serverOrigin.replace(/\/+$/, '');
@@ -1872,6 +2101,96 @@ if ($IsAdmin) {
 # Execute immediate first check-in
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $AgentFile
 Write-Host "SCI RMM Agent installed & running every 1 minute as Scheduled Task '$TaskName'."`;
+  }
+
+  private buildInstallerQueryString(
+    key: string,
+    opts?: {
+      company?: string;
+      department?: string;
+      ownerRole?: string;
+      assignedToName?: string;
+      assignedToEmail?: string;
+    },
+  ): string {
+    const params = new URLSearchParams();
+    params.set('key', key);
+    if (opts?.company) params.set('company', opts.company);
+    if (opts?.department) params.set('department', opts.department);
+    if (opts?.ownerRole) params.set('ownerRole', opts.ownerRole);
+    if (opts?.assignedToName) params.set('assignedToName', opts.assignedToName);
+    if (opts?.assignedToEmail) params.set('assignedToEmail', opts.assignedToEmail);
+    return params.toString();
+  }
+
+  async buildWindowsBatInstaller(
+    serverOrigin: string,
+    opts?: {
+      company?: string;
+      department?: string;
+      ownerRole?: string;
+      assignedToName?: string;
+      assignedToEmail?: string;
+    },
+  ): Promise<string> {
+    const settings = await this.getSettings();
+    const base = serverOrigin.replace(/\/+$/, '');
+    const qs = this.buildInstallerQueryString(settings.enrollmentKey, opts);
+    const ps1Url = `${base}/api/rmm/agent/download/install-agent.ps1?${qs}`;
+
+    return [
+      '@echo off',
+      'title SCI IT Portal - RMM Endpoint Agent Installer',
+      'echo ============================================================',
+      'echo   Steradian Capital IT Portal - Endpoint Monitoring Agent',
+      'echo ============================================================',
+      'echo Installing background health, hardware ^& software monitor...',
+      `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm '${ps1Url}' | iex"`,
+      'if %ERRORLEVEL% NEQ 0 (',
+      '  echo.',
+      '  echo [!] Installation encountered an error. Try right-clicking and Run as Administrator.',
+      '  pause',
+      '  exit /b %ERRORLEVEL%',
+      ')',
+      'echo.',
+      'echo [OK] SCI RMM Agent installed successfully and reporting to IT Portal.',
+      'pause',
+    ].join('\r\n');
+  }
+
+  async getSelfServiceInstaller(serverOrigin: string, user: any) {
+    const settings = await this.getSettings();
+    const base = serverOrigin.replace(/\/+$/, '');
+    const company = String(user?.company || 'SCI').trim();
+    const department = String(user?.departmentName || user?.department || '').trim();
+    const ownerRole = String(user?.role || '').trim();
+    const assignedToName = String(
+      user?.displayName || `${user?.firstName || ''} ${user?.lastName || ''}`.trim() || '',
+    ).trim();
+    const assignedToEmail = String(user?.email || '').trim().toLowerCase();
+
+    const qs = this.buildInstallerQueryString(settings.enrollmentKey, {
+      company,
+      department,
+      ownerRole,
+      assignedToName,
+      assignedToEmail,
+    });
+
+    const ps1Url = `${base}/api/rmm/agent/download/install-agent.ps1?${qs}`;
+    const batUrl = `${base}/api/rmm/agent/download/install-agent.bat?${qs}`;
+    const oneLineCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "irm '${ps1Url}' | iex"`;
+
+    return {
+      ownerName: assignedToName,
+      ownerEmail: assignedToEmail,
+      ownerRole,
+      company,
+      department,
+      ps1DownloadUrl: ps1Url,
+      batDownloadUrl: batUrl,
+      oneLineInstallCmd: oneLineCmd,
+    };
   }
 
   async getAgentScripts(serverOrigin: string) {
@@ -1932,6 +2251,7 @@ curl -sS -X POST "$SERVER_URL" \\
       checkinUrl: `${base}/api/rmm/agent/checkin`,
       networkScanUrl: `${base}/api/rmm/agent/network-scan`,
       installerDownloadUrl: `${base}/api/rmm/agent/download/install-agent.ps1?key=${key}`,
+      batInstallerDownloadUrl: `${base}/api/rmm/agent/download/install-agent.bat?key=${key}`,
       oneLineInstallCmd,
       windowsInstallerPs1,
       uninstallPs1,

@@ -32,6 +32,7 @@ import {
   ShieldAlert,
   Download,
   UserCheck,
+  Package,
 } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '../../components/ui/card';
 import { Button } from '../../components/ui/button';
@@ -42,7 +43,7 @@ import { useAuthStore } from '../../stores/auth.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { COMPANY_DEPARTMENT_DATA } from '../../data/company-departments';
 
-type RmmTab = 'devices' | 'alerts' | 'deploy' | 'settings';
+type RmmTab = 'devices' | 'software' | 'alerts' | 'deploy' | 'settings';
 
 const QUICK_REMOTE_COMMANDS = [
   {
@@ -195,6 +196,12 @@ export function RmmPage() {
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [companyFilter, setCompanyFilter] = useState('ALL');
   const [typeFilter, setTypeFilter] = useState('ALL');
+
+  // Software Inventory Tab & Modal Filters
+  const [softwareSearch, setSoftwareSearch] = useState('');
+  const [softwareDeviceFilter, setSoftwareDeviceFilter] = useState('ALL');
+  const [softwareViewMode, setSoftwareViewMode] = useState<'by-device' | 'by-app'>('by-device');
+  const [modalSoftwareSearch, setModalSoftwareSearch] = useState('');
 
   // Add Device / Probe Modal
   const [showAddModal, setShowAddModal] = useState(false);
@@ -411,6 +418,7 @@ export function RmmPage() {
     setSelectedDevice(device);
     setCommandInput('');
     setPresetName('Custom Command');
+    setModalSoftwareSearch('');
     setCleanupAlertId(cleanupPreset?.alertId || null);
     setCleanupReason(cleanupPreset?.reason || '');
     try {
@@ -631,7 +639,8 @@ export function RmmPage() {
 
   const buildFleetInstallerUrls = () => {
     const baseUrl = scripts?.installerDownloadUrl || '';
-    if (!baseUrl) return { downloadUrl: '', oneLineCmd: '' };
+    const batBaseUrl = scripts?.batInstallerDownloadUrl || '';
+    if (!baseUrl) return { downloadUrl: '', batDownloadUrl: '', oneLineCmd: '' };
     const params = new URLSearchParams();
     if (deployCompany) params.set('company', deployCompany);
     if (deployDepartment.trim()) params.set('department', deployDepartment.trim());
@@ -639,11 +648,152 @@ export function RmmPage() {
     const qs = params.toString();
     const joinChar = baseUrl.includes('?') ? '&' : '?';
     const downloadUrl = qs ? `${baseUrl}${joinChar}${qs}` : baseUrl;
+    const batDownloadUrl = batBaseUrl
+      ? qs
+        ? `${batBaseUrl}${batBaseUrl.includes('?') ? '&' : '?'}${qs}`
+        : batBaseUrl
+      : '';
     const oneLineCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "irm '${downloadUrl}' | iex"`;
-    return { downloadUrl, oneLineCmd };
+    return { downloadUrl, batDownloadUrl, oneLineCmd };
   };
 
-  const { downloadUrl: fleetDownloadUrl, oneLineCmd: fleetOneLineCmd } = buildFleetInstallerUrls();
+  const {
+    downloadUrl: fleetDownloadUrl,
+    batDownloadUrl: fleetBatDownloadUrl,
+    oneLineCmd: fleetOneLineCmd,
+  } = buildFleetInstallerUrls();
+
+  const softwareAnalytics = useMemo(() => {
+    const q = softwareSearch.trim().toLowerCase();
+    const agentDevices = devices.filter(
+      (d) => (Array.isArray(d.softwareInventory) && d.softwareInventory.length > 0) || d.monitorType === 'AGENT',
+    );
+    const appMap = new Map<
+      string,
+      {
+        name: string;
+        publisher: string;
+        versions: Set<string>;
+        devices: Array<{ id: string; name: string; user: string; company: string; version: string }>;
+      }
+    >();
+    let totalInstallations = 0;
+
+    const perDeviceRows = agentDevices
+      .filter((d) => softwareDeviceFilter === 'ALL' || d.id === softwareDeviceFilter)
+      .map((d) => {
+        const list = Array.isArray(d.softwareInventory) ? d.softwareInventory : [];
+        totalInstallations += list.length;
+
+        list.forEach((sw: any) => {
+          const swName = String(sw?.name || '').trim();
+          if (!swName) return;
+          const key = swName.toLowerCase();
+          if (!appMap.has(key)) {
+            appMap.set(key, {
+              name: swName,
+              publisher: String(sw.publisher || '').trim(),
+              versions: new Set<string>(),
+              devices: [],
+            });
+          }
+          const entry = appMap.get(key)!;
+          if (!entry.publisher && sw.publisher) entry.publisher = String(sw.publisher).trim();
+          if (sw.version) entry.versions.add(String(sw.version).trim());
+          entry.devices.push({
+            id: d.id,
+            name: d.displayName || d.hostname,
+            user: d.assignedToName || d.loggedInUser || d.department || '—',
+            company: d.company || 'SCI',
+            version: String(sw.version || '').trim(),
+          });
+        });
+
+        const filteredList = q
+          ? list.filter((sw: any) => {
+              const hay = `${sw.name || ''} ${sw.publisher || ''} ${sw.version || ''} ${d.displayName || ''} ${d.hostname || ''} ${d.assignedToName || ''}`.toLowerCase();
+              return hay.includes(q);
+            })
+          : list;
+
+        return { device: d, software: filteredList, totalCount: list.length };
+      })
+      .filter((row) => !q || row.software.length > 0);
+
+    const catalogRows = Array.from(appMap.values())
+      .map((item) => ({
+        ...item,
+        versionsList: Array.from(item.versions),
+      }))
+      .filter((item) => {
+        if (!q) return true;
+        const hay = `${item.name} ${item.publisher} ${item.versionsList.join(' ')} ${item.devices.map((x) => `${x.name} ${x.user}`).join(' ')}`.toLowerCase();
+        return hay.includes(q);
+      })
+      .sort((a, b) => b.devices.length - a.devices.length || a.name.localeCompare(b.name));
+
+    return {
+      agentDevices,
+      devicesWithSoftwareCount: devices.filter(
+        (d) => Array.isArray(d.softwareInventory) && d.softwareInventory.length > 0,
+      ).length,
+      totalInstallations,
+      uniqueAppsCount: appMap.size,
+      perDeviceRows,
+      catalogRows,
+    };
+  }, [devices, softwareSearch, softwareDeviceFilter]);
+
+  const handleExportSoftwareCsv = (targetDevices?: any[]) => {
+    const source = targetDevices || devices;
+    const esc = (v: any) => `"${String(v || '').replace(/"/g, '""')}"`;
+    const headers = [
+      'Device',
+      'Hostname',
+      'User / Owner',
+      'Role',
+      'Company',
+      'Department',
+      'OS',
+      'Serial Number',
+      'Software Name',
+      'Version',
+      'Publisher',
+      'Install Date',
+    ];
+    const rows: string[] = [];
+    source.forEach((d) => {
+      const list = Array.isArray(d.softwareInventory) ? d.softwareInventory : [];
+      list.forEach((sw: any) => {
+        rows.push(
+          [
+            esc(d.displayName || d.hostname),
+            esc(d.hostname),
+            esc(d.assignedToName || d.loggedInUser || ''),
+            esc(d.ownerRole || ''),
+            esc(d.company || 'SCI'),
+            esc(d.department || ''),
+            esc(d.osName || ''),
+            esc(d.serialNumber || ''),
+            esc(sw.name),
+            esc(sw.version),
+            esc(sw.publisher),
+            esc(sw.installDate),
+          ].join(','),
+        );
+      });
+    });
+    const csv = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows].join('\n');
+    const link = document.createElement('a');
+    link.setAttribute('href', encodeURI(csv));
+    link.setAttribute(
+      'download',
+      `SCI_RMM_Software_Inventory_${new Date().toISOString().split('T')[0]}.csv`,
+    );
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
 
   const selectedCompanyDepts = useMemo(() => {
     const match = COMPANY_DEPARTMENT_DATA.find((c) => c.name === deployCompany);
@@ -837,6 +987,7 @@ export function RmmPage() {
       <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar border-b border-slate-200 pb-2 text-xs">
         {[
           { id: 'devices', label: `Monitored Devices (${devices.length})`, icon: Monitor },
+          { id: 'software', label: `Installed Software (${softwareAnalytics.uniqueAppsCount})`, icon: Package },
           { id: 'alerts', label: `Alerts & Tickets (${summary.openAlertsCount || 0})`, icon: AlertTriangle },
           { id: 'deploy', label: 'Agent & LAN Scanner Setup', icon: Terminal },
           ...(isManagerOrAdmin ? [{ id: 'settings', label: 'Thresholds & Key', icon: Settings }] : []),
@@ -984,6 +1135,16 @@ export function RmmPage() {
                             {typeof d.metrics?.diskFreeGb === 'number'
                               ? ` • ${d.metrics.diskFreeGb} GB free`
                               : ''}
+                            {(d.ramTotalGb || d.diskTotalGb) ? (
+                              <span className="text-slate-600">
+                                {' '}• {d.ramTotalGb ? `${d.ramTotalGb}GB RAM` : ''}{d.ramTotalGb && d.diskTotalGb ? ' / ' : ''}{d.diskTotalGb ? `${d.diskTotalGb}GB Disk` : ''}
+                              </span>
+                            ) : null}
+                            {(d.softwareCount > 0 || (Array.isArray(d.softwareInventory) && d.softwareInventory.length > 0)) && (
+                              <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold border border-indigo-200">
+                                {d.softwareCount || d.softwareInventory.length} Apps
+                              </span>
+                            )}
                           </span>
                           <span>
                             {d.lastSeenAt ? `Seen ${formatTimeAgo(d.lastSeenAt)}` : 'Never checked in'}
@@ -1094,10 +1255,24 @@ export function RmmPage() {
                               </p>
                             </td>
                             <td className="py-3 px-3">
-                              <p className="text-slate-800 truncate max-w-[170px]">{d.osName || d.monitorType}</p>
-                              <p className="text-[10px] font-mono text-slate-400 truncate max-w-[170px]">
-                                {d.assetTag ? `${d.assetTag}` : d.serialNumber || d.model || '—'}
+                              <p className="text-slate-800 truncate max-w-[190px]">{d.osName || d.monitorType}</p>
+                              <p className="text-[10px] text-slate-500 truncate max-w-[190px]">
+                                {[d.manufacturer, d.model].filter(Boolean).join(' ') || d.serialNumber || '—'}
                               </p>
+                              <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                                {(d.ramTotalGb || d.diskTotalGb) && (
+                                  <span className="text-[10px] font-mono text-slate-500">
+                                    {d.ramTotalGb ? `${d.ramTotalGb}GB RAM` : ''}
+                                    {d.ramTotalGb && d.diskTotalGb ? ' • ' : ''}
+                                    {d.diskTotalGb ? `${d.diskTotalGb}GB SSD/HDD` : ''}
+                                  </span>
+                                )}
+                                {(d.softwareCount > 0 || (Array.isArray(d.softwareInventory) && d.softwareInventory.length > 0)) && (
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[9px] font-bold">
+                                    {d.softwareCount || d.softwareInventory.length} Apps
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="py-3 px-3">
                               <div className="grid grid-cols-3 gap-2 min-w-[240px]">
@@ -1171,7 +1346,294 @@ export function RmmPage() {
         </Card>
       )}
 
-      {/* TAB 2: ALERTS & AUTO-TICKETING */}
+      {/* TAB 2: INSTALLED SOFTWARE INVENTORY ACROSS EVERY DEVICE */}
+      {activeTab === 'software' && (
+        <div className="space-y-4">
+          {/* Summary Strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <Card className="border-slate-200 shadow-xs">
+              <CardContent className="p-4 flex items-center justify-between">
+                <div>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-600 block">
+                    Unique Applications
+                  </span>
+                  <span className="text-2xl font-bold text-slate-900">
+                    {softwareAnalytics.uniqueAppsCount}
+                  </span>
+                </div>
+                <Package className="w-7 h-7 text-indigo-500/70" />
+              </CardContent>
+            </Card>
+            <Card className="border-slate-200 shadow-xs">
+              <CardContent className="p-4 flex items-center justify-between">
+                <div>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-600 block">
+                    Total Software Installs
+                  </span>
+                  <span className="text-2xl font-bold text-slate-900">
+                    {softwareAnalytics.totalInstallations}
+                  </span>
+                </div>
+                <Boxes className="w-7 h-7 text-emerald-500/70" />
+              </CardContent>
+            </Card>
+            <Card className="border-slate-200 shadow-xs">
+              <CardContent className="p-4 flex items-center justify-between">
+                <div>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#F26522] block">
+                    Endpoints Reporting Apps
+                  </span>
+                  <span className="text-2xl font-bold text-slate-900">
+                    {softwareAnalytics.devicesWithSoftwareCount} / {softwareAnalytics.agentDevices.length}
+                  </span>
+                </div>
+                <Monitor className="w-7 h-7 text-orange-500/70" />
+              </CardContent>
+            </Card>
+          </div>
+
+          <Card className="shadow-sm border-slate-200">
+            <CardHeader className="py-3.5 border-b border-slate-100 bg-slate-50/70 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <CardTitle className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-2">
+                  <Package className="w-4 h-4 text-indigo-600" />
+                  <span>Installed Software Directory (Every Endpoint Device)</span>
+                </CardTitle>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div className="flex items-center gap-1 bg-slate-200/70 p-0.5 rounded-lg text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setSoftwareViewMode('by-device')}
+                      className={cn(
+                        'px-2.5 py-1 rounded-md font-semibold transition-colors',
+                        softwareViewMode === 'by-device'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900',
+                      )}
+                    >
+                      Per Device ({softwareAnalytics.perDeviceRows.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSoftwareViewMode('by-app')}
+                      className={cn(
+                        'px-2.5 py-1 rounded-md font-semibold transition-colors',
+                        softwareViewMode === 'by-app'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900',
+                      )}
+                    >
+                      Grouped By Software ({softwareAnalytics.catalogRows.length})
+                    </button>
+                  </div>
+
+                  {softwareAnalytics.totalInstallations > 0 && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => handleExportSoftwareCsv()}
+                      className="text-xs"
+                    >
+                      <Download className="w-3.5 h-3.5 mr-1.5 text-emerald-600" /> Export CSV
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={softwareSearch}
+                    onChange={(e) => setSoftwareSearch(e.target.value)}
+                    placeholder="Filter by software name, publisher, version, host, or employee..."
+                    className="w-full bg-white border border-slate-200 rounded-lg pl-8 pr-3 py-1.5 text-xs"
+                  />
+                </div>
+                <select
+                  value={softwareDeviceFilter}
+                  onChange={(e) => setSoftwareDeviceFilter(e.target.value)}
+                  className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs"
+                >
+                  <option value="ALL">All Monitored Agent Devices ({softwareAnalytics.agentDevices.length})</option>
+                  {softwareAnalytics.agentDevices.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.displayName || d.hostname} {d.assignedToName ? `— ${d.assignedToName}` : ''} (
+                      {Array.isArray(d.softwareInventory) ? d.softwareInventory.length : 0} apps)
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </CardHeader>
+
+            <CardContent className="p-0 divide-y divide-slate-100 text-xs">
+              {softwareAnalytics.totalInstallations === 0 ? (
+                <div className="p-10 text-center space-y-2">
+                  <Package className="w-9 h-9 text-slate-300 mx-auto" />
+                  <p className="text-xs font-bold text-slate-700">
+                    No Software Inventory Received Yet
+                  </p>
+                  <p className="text-[11px] text-slate-500 max-w-md mx-auto">
+                    Deploy or update the Windows RMM Agent (v1.2.0) on Employee &amp; HOD computers. Once checked in, every computer&apos;s hardware details and installed software list will appear here automatically.
+                  </p>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setActiveTab('deploy')}
+                    className="text-xs mt-1"
+                  >
+                    Go to Agent Installer
+                  </Button>
+                </div>
+              ) : softwareViewMode === 'by-device' ? (
+                softwareAnalytics.perDeviceRows.length === 0 ? (
+                  <div className="p-8 text-center text-slate-500">
+                    No devices or applications matched your search filter.
+                  </div>
+                ) : (
+                  softwareAnalytics.perDeviceRows.map(({ device, software, totalCount }) => (
+                    <div key={device.id} className="p-4 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl p-3">
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-slate-900">
+                              {device.displayName || device.hostname}
+                            </span>
+                            {getStatusBadge(device.status)}
+                            {device.ownerRole && (
+                              <span
+                                className={cn(
+                                  'px-1.5 py-0.5 rounded text-[9px] font-bold',
+                                  device.ownerRole === 'HOD'
+                                    ? 'bg-purple-100 text-purple-800'
+                                    : 'bg-blue-100 text-blue-800',
+                                )}
+                              >
+                                {device.ownerRole}
+                              </span>
+                            )}
+                            <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-bold">
+                              {totalCount} Installed Software
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-600">
+                            <strong>User:</strong> {device.assignedToName || device.loggedInUser || 'Unassigned'} •{' '}
+                            <strong>{device.company || 'SCI'}</strong>
+                            {device.department ? ` • ${device.department}` : ''}
+                          </p>
+                          <p className="text-[10px] font-mono text-slate-500">
+                            {[device.manufacturer, device.model].filter(Boolean).join(' ') || 'Hardware'} •{' '}
+                            {device.processor || 'CPU'} •{' '}
+                            {device.ramTotalGb ? `${device.ramTotalGb} GB RAM` : '—'} •{' '}
+                            {device.diskTotalGb ? `${device.diskTotalGb} GB Disk` : '—'} •{' '}
+                            SN: {device.serialNumber || '—'} • OS: {device.osName || '—'}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => openDeviceModal(device)}
+                            className="text-xs"
+                          >
+                            Full Device View
+                          </Button>
+                        </div>
+                      </div>
+
+                      {software.length === 0 ? (
+                        <p className="text-[11px] text-slate-400 italic px-1">
+                          Waiting for v1.2.0 agent check-in to collect software list from this device.
+                        </p>
+                      ) : (
+                        <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                          <table className="w-full min-w-[600px] text-left text-[11px]">
+                            <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                              <tr>
+                                <th className="py-2 px-3">Application Name</th>
+                                <th className="py-2 px-3">Version</th>
+                                <th className="py-2 px-3">Publisher</th>
+                                <th className="py-2 px-3">Install Date</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {software.map((sw: any, idx: number) => (
+                                <tr key={`${device.id}-${sw.name}-${idx}`} className="hover:bg-slate-50/70">
+                                  <td className="py-1.5 px-3 font-semibold text-slate-900">{sw.name}</td>
+                                  <td className="py-1.5 px-3 font-mono text-slate-600">{sw.version || '—'}</td>
+                                  <td className="py-1.5 px-3 text-slate-600">{sw.publisher || '—'}</td>
+                                  <td className="py-1.5 px-3 font-mono text-slate-400">{sw.installDate || '—'}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )
+              ) : softwareAnalytics.catalogRows.length === 0 ? (
+                <div className="p-8 text-center text-slate-500">
+                  No applications matched your search filter.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[760px] text-left text-xs">
+                    <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                      <tr>
+                        <th className="py-2.5 px-4">Software Name</th>
+                        <th className="py-2.5 px-3">Publisher</th>
+                        <th className="py-2.5 px-3">Versions Found</th>
+                        <th className="py-2.5 px-3">Installs</th>
+                        <th className="py-2.5 px-4">Installed On Devices</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {softwareAnalytics.catalogRows.map((app) => (
+                        <tr key={app.name} className="hover:bg-slate-50/70 align-top">
+                          <td className="py-2.5 px-4 font-bold text-slate-900">{app.name}</td>
+                          <td className="py-2.5 px-3 text-slate-600">{app.publisher || '—'}</td>
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600">
+                            {app.versionsList.length > 0 ? app.versionsList.join(', ') : '—'}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-bold">
+                              {app.devices.length} device{app.devices.length === 1 ? '' : 's'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-4">
+                            <div className="flex flex-wrap gap-1.5">
+                              {app.devices.map((dx) => (
+                                <button
+                                  key={`${app.name}-${dx.id}`}
+                                  type="button"
+                                  onClick={() => {
+                                    const found = devices.find((x) => x.id === dx.id);
+                                    if (found) openDeviceModal(found);
+                                  }}
+                                  className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-orange-50 hover:text-[#d95314] border border-slate-200 text-[10px] text-slate-700"
+                                >
+                                  <strong>{dx.name}</strong> ({dx.user})
+                                  {dx.version ? ` v${dx.version}` : ''}
+                                </button>
+                              ))}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      {/* TAB 3: ALERTS & AUTO-TICKETING */}
       {activeTab === 'alerts' && (
         <Card className="shadow-sm border-slate-200">
           <CardHeader className="py-3.5 border-b border-slate-100 bg-slate-50/70">
@@ -1335,13 +1797,22 @@ export function RmmPage() {
                 </p>
               </div>
               <div className="flex items-center gap-2 flex-wrap">
+                {fleetBatDownloadUrl && (
+                  <a
+                    href={fleetBatDownloadUrl}
+                    download="Install-SCI-RMM-Agent.bat"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F26522] hover:bg-[#d95314] text-white text-xs font-semibold shadow-xs"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Download .bat (1-Click)
+                  </a>
+                )}
                 {fleetDownloadUrl && (
                   <a
                     href={fleetDownloadUrl}
-                    download="install-sci-rmm-agent.ps1"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F26522] hover:bg-[#d95314] text-white text-xs font-semibold shadow-xs"
+                    download="Install-SCI-RMM-Agent.ps1"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold shadow-xs"
                   >
-                    <Download className="w-3.5 h-3.5" /> Download .ps1 Installer
+                    <Download className="w-3.5 h-3.5" /> Download .ps1
                   </a>
                 )}
                 {scripts?.uninstallPs1 && (
@@ -1855,17 +2326,30 @@ export function RmmPage() {
             <div className="p-5 overflow-y-auto space-y-4 text-xs">
               {/* Hardware / OS Snapshot */}
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200">
-                <div><span className="text-[10px] text-slate-400 block">OS</span><strong>{selectedDevice.osName || '—'}</strong></div>
-                <div><span className="text-[10px] text-slate-400 block">Model</span><strong>{selectedDevice.model || '—'}</strong></div>
-                <div><span className="text-[10px] text-slate-400 block">Serial</span><strong className="font-mono">{selectedDevice.serialNumber || '—'}</strong></div>
-                <div><span className="text-[10px] text-slate-400 block">Processor</span><strong className="truncate block">{selectedDevice.processor || '—'}</strong></div>
+                <div><span className="text-[10px] text-slate-400 block">Manufacturer / Model</span><strong>{[selectedDevice.manufacturer, selectedDevice.model].filter(Boolean).join(' ') || '—'}</strong></div>
+                <div><span className="text-[10px] text-slate-400 block">OS &amp; Version</span><strong>{selectedDevice.osName || '—'} {selectedDevice.osVersion ? `(${selectedDevice.osVersion})` : ''}</strong></div>
+                <div><span className="text-[10px] text-slate-400 block">Serial Number</span><strong className="font-mono">{selectedDevice.serialNumber || '—'}</strong></div>
+                <div><span className="text-[10px] text-slate-400 block">Processor</span><strong className="truncate block" title={selectedDevice.processor || ''}>{selectedDevice.processor || '—'}</strong></div>
                 <div><span className="text-[10px] text-slate-400 block">RAM / Disk</span><strong>{selectedDevice.ramTotalGb ? `${selectedDevice.ramTotalGb} GB` : '—'} / {selectedDevice.diskTotalGb ? `${selectedDevice.diskTotalGb} GB` : '—'}</strong></div>
-                <div>
-                  <span className="text-[10px] text-slate-400 block">Owner / Logged User</span>
-                  <strong>{selectedDevice.assignedToName || selectedDevice.loggedInUser || '—'}</strong>
-                  {selectedDevice.ownerRole && (
-                    <span className="ml-1.5 px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 text-[9px] font-bold">
-                      {selectedDevice.ownerRole}
+                <div><span className="text-[10px] text-slate-400 block">IP / MAC Address</span><strong className="font-mono text-[11px]">{selectedDevice.ipAddress || '—'}{selectedDevice.macAddress ? ` • ${selectedDevice.macAddress}` : ''}</strong></div>
+                <div className="col-span-2 sm:col-span-3 pt-1 border-t border-slate-200/70 flex items-center justify-between flex-wrap gap-2">
+                  <div>
+                    <span className="text-[10px] text-slate-400">Assigned Owner / Logged User: </span>
+                    <strong>{selectedDevice.assignedToName || selectedDevice.loggedInUser || '—'}</strong>
+                    {selectedDevice.ownerRole && (
+                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 text-[9px] font-bold">
+                        {selectedDevice.ownerRole}
+                      </span>
+                    )}
+                    {selectedDevice.department && (
+                      <span className="text-[10px] text-slate-500 ml-1.5">
+                        ({selectedDevice.company || 'SCI'} • {selectedDevice.department})
+                      </span>
+                    )}
+                  </div>
+                  {selectedDevice.agentVersion && (
+                    <span className="text-[10px] font-mono text-slate-500">
+                      Agent v{selectedDevice.agentVersion}
                     </span>
                   )}
                 </div>
@@ -1913,6 +2397,82 @@ export function RmmPage() {
                   </div>
                 </div>
               )}
+
+              {/* Installed Software Inventory on this Device */}
+              <div className="p-3.5 rounded-xl border border-indigo-200/80 bg-indigo-50/30 space-y-2.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <span className="font-bold text-slate-900 flex items-center gap-1.5">
+                    <Package className="w-4 h-4 text-indigo-600" />
+                    Installed Software (
+                    {Array.isArray(selectedDevice.softwareInventory)
+                      ? selectedDevice.softwareInventory.length
+                      : 0}
+                    )
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <div className="relative">
+                      <Search className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={modalSoftwareSearch}
+                        onChange={(e) => setModalSoftwareSearch(e.target.value)}
+                        placeholder="Search installed apps..."
+                        className="bg-white border border-slate-200 rounded-lg pl-7 pr-2.5 py-1 text-[11px] w-48"
+                      />
+                    </div>
+                    {Array.isArray(selectedDevice.softwareInventory) &&
+                      selectedDevice.softwareInventory.length > 0 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => handleExportSoftwareCsv([selectedDevice])}
+                          className="h-7 px-2 text-[11px]"
+                        >
+                          <Download className="w-3 h-3 mr-1" /> CSV
+                        </Button>
+                      )}
+                  </div>
+                </div>
+
+                {!Array.isArray(selectedDevice.softwareInventory) ||
+                selectedDevice.softwareInventory.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 italic">
+                    No software inventory collected yet. Ensure the endpoint is running Agent v1.2.0+.
+                  </p>
+                ) : (
+                  <div className="max-h-52 overflow-y-auto border border-slate-200 rounded-xl bg-white">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="bg-slate-50 text-slate-500 border-b border-slate-200 sticky top-0">
+                        <tr>
+                          <th className="py-1.5 px-3">Application</th>
+                          <th className="py-1.5 px-3">Version</th>
+                          <th className="py-1.5 px-3">Publisher</th>
+                          <th className="py-1.5 px-3">Install Date</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {selectedDevice.softwareInventory
+                          .filter((sw: any) => {
+                            if (!modalSoftwareSearch.trim()) return true;
+                            const q = modalSoftwareSearch.toLowerCase();
+                            return `${sw.name || ''} ${sw.version || ''} ${sw.publisher || ''}`
+                              .toLowerCase()
+                              .includes(q);
+                          })
+                          .map((sw: any, idx: number) => (
+                            <tr key={`${sw.name}-${idx}`} className="hover:bg-slate-50/70">
+                              <td className="py-1.5 px-3 font-semibold text-slate-900">{sw.name}</td>
+                              <td className="py-1.5 px-3 font-mono text-slate-600">{sw.version || '—'}</td>
+                              <td className="py-1.5 px-3 text-slate-600">{sw.publisher || '—'}</td>
+                              <td className="py-1.5 px-3 font-mono text-slate-400">{sw.installDate || '—'}</td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
 
               {/* MSP Remediation Workflow: Step 1 Remote Investigate -> Step 2 Authorized Cleanup */}
               <div className="p-3.5 rounded-xl border border-orange-200 bg-orange-50/40 space-y-3">

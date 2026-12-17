@@ -25,6 +25,7 @@ import {
   Copy,
   Trash2,
   Users,
+  Activity,
 } from 'lucide-react';
 import { Button } from '../../components/ui/button';
 import { Badge } from '../../components/ui/badge';
@@ -117,6 +118,8 @@ export function AdminAssetsInventoryPage() {
   const [assets, setAssets] = useState<any[]>([]);
   const [systemUsers, setSystemUsers] = useState<any[]>([]);
   const [directoryOverrides, setDirectoryOverrides] = useState<any[]>([]);
+  const [rmmDevices, setRmmDevices] = useState<any[]>([]);
+  const [syncingRmmInModal, setSyncingRmmInModal] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [viewMode, setViewMode] = useState<ViewMode>('all');
 
@@ -182,10 +185,11 @@ export function AdminAssetsInventoryPage() {
   const fetchData = async () => {
     try {
       setIsLoading(true);
-      const [assetsRes, usersRes, overridesRes] = await Promise.all([
+      const [assetsRes, usersRes, overridesRes, rmmRes] = await Promise.all([
         api.get('/assets'),
         api.get('/users?limit=500').catch(() => ({ data: { data: [] } })),
         api.get('/users/directory-overrides').catch(() => ({ data: [] })),
+        api.get('/rmm/devices').catch(() => ({ data: [] })),
       ]);
 
       if (Array.isArray(assetsRes.data)) {
@@ -201,6 +205,10 @@ export function AdminAssetsInventoryPage() {
 
       if (Array.isArray(overridesRes.data)) {
         setDirectoryOverrides(overridesRes.data);
+      }
+
+      if (Array.isArray(rmmRes.data)) {
+        setRmmDevices(rmmRes.data);
       }
     } catch (err) {
       console.warn('Failed to fetch IT assets / users:', err);
@@ -607,6 +615,52 @@ export function AdminAssetsInventoryPage() {
     setDeviceDrafts((prev) =>
       prev.map((d) => (d.draftId === draftId ? { ...d, ...patch } : d)),
     );
+  };
+
+  const findMatchingRmmDevice = (draft: DeviceDraftState) => {
+    const editingAsset = editingAssetId ? assets.find((a) => a.id === editingAssetId) : null;
+    if (editingAsset?.rmmDeviceId) {
+      const direct = rmmDevices.find((d) => d.id === editingAsset.rmmDeviceId);
+      if (direct) return direct;
+    }
+    const sn = (draft.serialNumber || '').trim().toLowerCase();
+    const host = (draft.computerName || '').trim().toLowerCase();
+    return (
+      rmmDevices.find((d) => {
+        if (sn.length > 2 && String(d.serialNumber || '').trim().toLowerCase() === sn) return true;
+        if (host.length > 2 && String(d.hostname || '').trim().toLowerCase() === host) return true;
+        return false;
+      }) || null
+    );
+  };
+
+  const handleSyncDraftFromRmm = async (rmmDev: any, draftId: string) => {
+    if (!rmmDev?.id) return;
+    try {
+      setSyncingRmmInModal(true);
+      const res = await api.post(`/rmm/devices/${rmmDev.id}/sync-asset`);
+      const syncedAsset = res.data?.asset;
+      if (syncedAsset) {
+        updateDeviceDraft(draftId, {
+          computerName: syncedAsset.computerName || '',
+          model: syncedAsset.model || '',
+          serialNumber: syncedAsset.serialNumber || '',
+          details: syncedAsset.details || '',
+          processor: syncedAsset.processor || '',
+          hdd: syncedAsset.hdd || '',
+          ssd: syncedAsset.ssd || '',
+          ram: syncedAsset.ram || '',
+          description: syncedAsset.description || syncedAsset.notes || '',
+        });
+      }
+      await fetchData();
+    } catch (err: any) {
+      setFormError(
+        err?.response?.data?.message || 'Failed to sync RMM hardware details into asset fields.',
+      );
+    } finally {
+      setSyncingRmmInModal(false);
+    }
   };
 
   const handleAddDeviceDraft = (deviceType = '') => {
@@ -2367,6 +2421,45 @@ export function AdminAssetsInventoryPage() {
                           />
                         </div>
 
+                        {(() => {
+                          const matchedRmm = findMatchingRmmDevice(draft);
+                          if (!matchedRmm) return null;
+                          const swCount =
+                            matchedRmm.softwareCount ??
+                            (Array.isArray(matchedRmm.softwareInventory)
+                              ? matchedRmm.softwareInventory.length
+                              : 0);
+                          return (
+                            <div className="sm:col-span-2 lg:col-span-4 rounded-xl border border-orange-200 bg-orange-50/70 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#d95314]">
+                                  <Activity className="w-3.5 h-3.5" />
+                                  <span>
+                                    RMM Agent Linked: {matchedRmm.displayName || matchedRmm.hostname}
+                                  </span>
+                                  {swCount > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[10px] font-bold">
+                                      {swCount} Installed Apps
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[10px] text-slate-600 truncate">
+                                  OS: {matchedRmm.osName || '—'} • RAM: {matchedRmm.ramTotalGb ? `${matchedRmm.ramTotalGb} GB` : '—'} • Disk: {matchedRmm.diskTotalGb ? `${matchedRmm.diskTotalGb} GB` : '—'} • IP: {matchedRmm.ipAddress || '—'}
+                                </p>
+                              </div>
+                              <Button
+                                type="button"
+                                size="sm"
+                                isLoading={syncingRmmInModal}
+                                onClick={() => handleSyncDraftFromRmm(matchedRmm, draft.draftId)}
+                                className="bg-[#F26522] hover:bg-[#d95314] text-white text-[11px] font-semibold shrink-0"
+                              >
+                                <RefreshCw className="w-3 h-3 mr-1" /> Fill Details / HDD / Description from RMM
+                              </Button>
+                            </div>
+                          );
+                        })()}
+
                         {(draft.showAllSpecs || draftConfig.showProcessor) && (
                           <div>
                             <label className="block text-[11px] font-bold text-slate-700 mb-1">
@@ -2555,14 +2648,14 @@ export function AdminAssetsInventoryPage() {
                           <label className="block text-[11px] font-bold text-slate-700 mb-1">
                             Description
                           </label>
-                          <input
-                            type="text"
+                          <textarea
+                            rows={3}
                             value={draft.description}
                             onChange={(e) =>
                               updateDeviceDraft(draft.draftId, { description: e.target.value })
                             }
-                            placeholder="Additional notes, accessories, condition, warranty or remarks..."
-                            className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:bg-white"
+                            placeholder="Additional notes, RMM hardware/OS/drive specs, accessories, condition, warranty or remarks..."
+                            className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:bg-white resize-y"
                           />
                         </div>
                       </div>

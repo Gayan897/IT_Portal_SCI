@@ -15,6 +15,7 @@ import { api } from '../../lib/api';
 import { useAuthStore } from '../../stores/auth.store';
 import { Button } from '../../components/ui/button';
 import { getMobileOptionBadges } from '../../data/asset-device-config';
+import { AgentDownloadCard } from '../../components/rmm/agent-download-card';
 
 export function HodDepartmentAssetsPage() {
   const { user } = useAuthStore();
@@ -281,6 +282,9 @@ export function HodDepartmentAssetsPage() {
           </div>
         </div>
       </div>
+
+      {/* Department Monitoring Agent Installer */}
+      <AgentDownloadCard theme="dark" />
 
       {/* Scope Tabs + Search/Filter Toolbar */}
       <div className="bg-white border border-slate-200 rounded-xl p-3 flex flex-col lg:flex-row items-center justify-between gap-3 text-xs shadow-2xs">

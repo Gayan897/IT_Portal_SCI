@@ -19,6 +19,7 @@ import {
   getDeviceTypeFieldConfig,
   getMobileOptionBadges,
 } from '../../data/asset-device-config';
+import { AgentDownloadCard } from '../../components/rmm/agent-download-card';
 
 export function MyAssetsPage() {
   const { user } = useAuthStore();
@@ -68,17 +69,20 @@ export function MyAssetsPage() {
 
   if (!assets || assets.length === 0) {
     return (
-      <div className="min-h-[320px] flex flex-col items-center justify-center p-12 text-center select-none bg-white border border-slate-200 rounded-2xl">
-        <div className="w-12 h-12 rounded-full bg-slate-100 flex items-center justify-center text-slate-300 mb-3">
-          <Laptop className="w-6 h-6" />
+      <div className="space-y-5 font-['Inter',sans-serif]">
+        <AgentDownloadCard theme="light" />
+        <div className="min-h-[280px] flex flex-col items-center justify-center p-12 text-center select-none bg-white border border-slate-200 rounded-2xl">
+          <div className="w-12 h-12 rounded-full bg-slate-100 flex items-center justify-center text-slate-300 mb-3">
+            <Laptop className="w-6 h-6" />
+          </div>
+          <p className="text-sm font-semibold text-slate-600">No IT assets currently assigned</p>
+          <p className="text-xs text-slate-400 mt-1 max-w-sm">
+            You currently have no hardware devices or equipment assigned to your account by IT Admin.
+          </p>
+          <Button variant="outline" size="sm" onClick={fetchMyAssets} className="mt-4 text-xs">
+            <RefreshCw className="w-3.5 h-3.5 mr-1.5" /> Refresh
+          </Button>
         </div>
-        <p className="text-sm font-semibold text-slate-600">No IT assets currently assigned</p>
-        <p className="text-xs text-slate-400 mt-1 max-w-sm">
-          You currently have no hardware devices or equipment assigned to your account by IT Admin.
-        </p>
-        <Button variant="outline" size="sm" onClick={fetchMyAssets} className="mt-4 text-xs">
-          <RefreshCw className="w-3.5 h-3.5 mr-1.5" /> Refresh
-        </Button>
       </div>
     );
   }
@@ -141,6 +145,8 @@ export function MyAssetsPage() {
           </div>
         </div>
       </div>
+
+      <AgentDownloadCard theme="light" />
 
       {/* Assigned Assets Table or Cards */}
       {viewLayout === 'table' ? (

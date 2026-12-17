@@ -158,7 +158,7 @@ export class RmmController {
 
   @Post('devices/:id/sync-asset')
   @ApiBearerAuth()
-  @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER)
+  @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT)
   @ApiOperation({ summary: 'Sync or link a monitored device with the IT Assets Inventory' })
   syncAsset(@Param('id') id: string) {
     return this.rmmService.syncDeviceToAsset(id);
@@ -220,6 +220,23 @@ export class RmmController {
     return this.rmmService.regenerateEnrollmentKey();
   }
 
+  @Get('my-agent-installer')
+  @ApiBearerAuth()
+  @Roles(
+    Role.EMPLOYEE,
+    Role.HOD,
+    Role.IT_ASSISTANT,
+    Role.IT_MANAGER,
+    Role.SYSTEM_ADMIN,
+  )
+  @ApiOperation({
+    summary:
+      'Get pre-configured Windows RMM agent installer download URLs for the logged-in Employee or HOD',
+  })
+  getMyAgentInstaller(@Req() req: Request, @CurrentUser() user: any) {
+    return this.rmmService.getSelfServiceInstaller(this.resolveOrigin(req), user);
+  }
+
   @Get('agent-script')
   @ApiBearerAuth()
   @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT)
@@ -239,16 +256,47 @@ export class RmmController {
     @Query('company') company?: string,
     @Query('department') department?: string,
     @Query('ownerRole') ownerRole?: string,
+    @Query('assignedToName') assignedToName?: string,
+    @Query('assignedToEmail') assignedToEmail?: string,
   ) {
     await this.rmmService.validateAgentKey(key || headerKey);
     const script = await this.rmmService.buildWindowsInstallerScript(this.resolveOrigin(req), {
       company,
       department,
       ownerRole,
+      assignedToName,
+      assignedToEmail,
     });
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="Install-SCI-RMM-Agent.ps1"');
     return res.send(script);
+  }
+
+  @Public()
+  @Get('agent/download/install-agent.bat')
+  @ApiOperation({ summary: 'Download double-click Windows batch launcher for Employee & HOD RMM agent installation (requires ?key=...)' })
+  async downloadWindowsBatInstaller(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Query('key') key?: string,
+    @Headers('x-rmm-key') headerKey?: string,
+    @Query('company') company?: string,
+    @Query('department') department?: string,
+    @Query('ownerRole') ownerRole?: string,
+    @Query('assignedToName') assignedToName?: string,
+    @Query('assignedToEmail') assignedToEmail?: string,
+  ) {
+    await this.rmmService.validateAgentKey(key || headerKey);
+    const bat = await this.rmmService.buildWindowsBatInstaller(this.resolveOrigin(req), {
+      company,
+      department,
+      ownerRole,
+      assignedToName,
+      assignedToEmail,
+    });
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', 'attachment; filename="Install-SCI-RMM-Agent.bat"');
+    return res.send(bat);
   }
 
   @Public()
