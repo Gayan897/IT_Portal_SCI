@@ -6,6 +6,7 @@ import {
   NotFoundException,
   UnauthorizedException,
   BadRequestException,
+  ForbiddenException,
   OnModuleInit,
   OnModuleDestroy,
   Inject,
@@ -27,6 +28,18 @@ export type RmmDeviceType =
 
 export type RmmDeviceStatus = 'ONLINE' | 'WARNING' | 'CRITICAL' | 'OFFLINE' | 'UNKNOWN';
 export type RmmMonitorType = 'AGENT' | 'HTTP' | 'TCP' | 'LAN_PING';
+export type CleanupScope =
+  | 'SAFE_SYSTEM_CACHE'
+  | 'DEEP_USER_TEMP_AND_CACHE'
+  | 'WINDOWS_UPDATE_CACHE';
+
+export interface RmmDriveInfo {
+  drive: string;
+  label?: string;
+  totalGb: number;
+  freeGb: number;
+  usedPercent: number;
+}
 
 export interface RmmSettings {
   enrollmentKey: string;
@@ -38,6 +51,118 @@ export interface RmmSettings {
   syncToAssets: boolean;
   updatedAt?: string;
 }
+
+const CLEANUP_SCRIPTS: Record<
+  CleanupScope,
+  { title: string; description: string; command: string }
+> = {
+  SAFE_SYSTEM_CACHE: {
+    title: 'Authorized Safe Temp & Recycle Bin Cleanup',
+    description:
+      'Clears C:\\Windows\\Temp, User %TEMP% files older than 3 days, and empties the Recycle Bin. User documents are never touched.',
+    command: `$before = [math]::Round((Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'").FreeSpace / 1GB, 2)
+$removedBytes = 0
+$cutoff = (Get-Date).AddDays(-3)
+foreach ($p in @("$env:SystemRoot\\Temp", $env:TEMP)) {
+  if (Test-Path $p) {
+    Get-ChildItem -Path $p -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer -and $_.LastWriteTime -lt $cutoff } | ForEach-Object {
+      $removedBytes += $_.Length
+      Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+try { Clear-RecycleBin -Force -ErrorAction SilentlyContinue } catch {}
+$after = [math]::Round((Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'").FreeSpace / 1GB, 2)
+$reclaimed = [math]::Round(($after - $before), 2)
+Write-Output "[CLEANUP_SUMMARY] beforeFreeGb=$before afterFreeGb=$after reclaimedGb=$reclaimed"
+Write-Output "Authorized Safe Temp & Recycle Bin Cleanup complete."
+Write-Output "Drive C: Free Before: $before GB | After: $after GB | Reclaimed: $reclaimed GB"`,
+  },
+  DEEP_USER_TEMP_AND_CACHE: {
+    title: 'Authorized Deep Cache & Browser/Teams Cleanup',
+    description:
+      'Clears Windows Temp, all User %TEMP%, Recycle Bin, Delivery Optimization cache, and Edge/Chrome/Teams cache folders. User personal files stay intact.',
+    command: `$before = [math]::Round((Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'").FreeSpace / 1GB, 2)
+foreach ($p in @("$env:SystemRoot\\Temp", $env:TEMP, "$env:SystemRoot\\SoftwareDistribution\\DeliveryOptimization\\Cache")) {
+  if (Test-Path $p) {
+    Get-ChildItem -Path $p -Recurse -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+Get-ChildItem "C:\\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+  $u = $_.FullName
+  foreach ($sub in @(
+    "$u\\AppData\\Local\\Temp",
+    "$u\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Cache",
+    "$u\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache",
+    "$u\\AppData\\Roaming\\Microsoft\\Teams\\Cache"
+  )) {
+    if (Test-Path $sub) {
+      Get-ChildItem -Path $sub -Recurse -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+try { Clear-RecycleBin -Force -ErrorAction SilentlyContinue } catch {}
+$after = [math]::Round((Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'").FreeSpace / 1GB, 2)
+$reclaimed = [math]::Round(($after - $before), 2)
+Write-Output "[CLEANUP_SUMMARY] beforeFreeGb=$before afterFreeGb=$after reclaimedGb=$reclaimed"
+Write-Output "Authorized Deep Cache Cleanup complete."
+Write-Output "Drive C: Free Before: $before GB | After: $after GB | Reclaimed: $reclaimed GB"`,
+  },
+  WINDOWS_UPDATE_CACHE: {
+    title: 'Authorized Windows Update & Installer Cache Cleanup',
+    description:
+      'Stops wuauserv, clears C:\\Windows\\SoftwareDistribution\\Download, restarts wuauserv, and clears Windows Temp & Recycle Bin.',
+    command: `$before = [math]::Round((Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'").FreeSpace / 1GB, 2)
+try { Stop-Service -Name wuauserv -Force -ErrorAction SilentlyContinue } catch {}
+if (Test-Path "$env:SystemRoot\\SoftwareDistribution\\Download") {
+  Get-ChildItem "$env:SystemRoot\\SoftwareDistribution\\Download" -Recurse -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+}
+try { Start-Service -Name wuauserv -ErrorAction SilentlyContinue } catch {}
+if (Test-Path "$env:SystemRoot\\Temp") {
+  Get-ChildItem "$env:SystemRoot\\Temp" -Recurse -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+}
+try { Clear-RecycleBin -Force -ErrorAction SilentlyContinue } catch {}
+$after = [math]::Round((Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'").FreeSpace / 1GB, 2)
+$reclaimed = [math]::Round(($after - $before), 2)
+Write-Output "[CLEANUP_SUMMARY] beforeFreeGb=$before afterFreeGb=$after reclaimedGb=$reclaimed"
+Write-Output "Authorized Windows Update Cache Cleanup complete."
+Write-Output "Drive C: Free Before: $before GB | After: $after GB | Reclaimed: $reclaimed GB"`,
+  },
+};
+
+const INVESTIGATION_SCRIPT = `$drives = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
+  $t = [math]::Round($_.Size / 1GB, 2)
+  $f = [math]::Round($_.FreeSpace / 1GB, 2)
+  $u = if ($_.Size -gt 0) { [math]::Round((($_.Size - $_.FreeSpace) / $_.Size) * 100, 1) } else { 0 }
+  "$($_.DeviceID) ($($_.VolumeName)) -> $f GB free / $t GB total ($u% used)"
+}
+function Get-FolderSizeMB($path) {
+  if (-not (Test-Path $path)) { return 0 }
+  $b = (Get-ChildItem -Path $path -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+  return [math]::Round(($b / 1MB), 1)
+}
+$winTempMb = Get-FolderSizeMB "$env:SystemRoot\\Temp"
+$usrTempMb = Get-FolderSizeMB "$env:TEMP"
+$wuCacheMb = Get-FolderSizeMB "$env:SystemRoot\\SoftwareDistribution\\Download"
+$topDirs = Get-ChildItem "C:\\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+  $sz = Get-FolderSizeMB $_.FullName
+  [PSCustomObject]@{ User = $_.Name; SizeMB = $sz }
+} | Sort-Object SizeMB -Descending | Select-Object -First 5
+$topProcs = Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 6 Name,Id,@{N="RAM_MB";E={[math]::Round($_.WorkingSet64/1MB,1)}}
+
+Write-Output "=== DRIVE SPACE BREAKDOWN ==="
+$drives | ForEach-Object { Write-Output $_ }
+Write-Output ""
+Write-Output "=== RECLAIMABLE CACHE & TEMP ==="
+Write-Output "Windows Temp (C:\\Windows\\Temp): $winTempMb MB"
+Write-Output "Current User Temp (%TEMP%): $usrTempMb MB"
+Write-Output "Windows Update Download Cache: $wuCacheMb MB"
+Write-Output ""
+Write-Output "=== TOP USER PROFILES BY SIZE ==="
+($topDirs | Format-Table -AutoSize | Out-String).Trim() | Write-Output
+Write-Output ""
+Write-Output "=== TOP MEMORY PROCESSES ==="
+($topProcs | Format-Table -AutoSize | Out-String).Trim() | Write-Output`;
 
 @Injectable()
 export class RmmService implements OnModuleInit, OnModuleDestroy {
@@ -58,7 +183,6 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   onModuleInit() {
-    // Evaluate offline heartbeats and cloud HTTP/TCP probes every 2 minutes
     this.monitorInterval = setInterval(() => {
       void this.runScheduledChecks().catch((err) => {
         this.logger.warn(`RMM scheduled check skipped: ${err?.message || err}`);
@@ -201,7 +325,11 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    if (device.monitorType === 'HTTP' || device.monitorType === 'TCP' || device.monitorType === 'LAN_PING') {
+    if (
+      device.monitorType === 'HTTP' ||
+      device.monitorType === 'TCP' ||
+      device.monitorType === 'LAN_PING'
+    ) {
       if (device.lastProbeStatus === 'DOWN') {
         return {
           status: 'CRITICAL',
@@ -222,7 +350,8 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     const disk = Number(m.diskUsedPercent ?? 0);
 
     if (disk >= settings.diskAlertThreshold) {
-      return { status: 'CRITICAL', reason: `Disk usage critical (${disk}%)` };
+      const freeLabel = m.diskFreeGb !== undefined && m.diskFreeGb !== null ? ` (${m.diskFreeGb} GB free)` : '';
+      return { status: 'CRITICAL', reason: `Low disk space — ${disk}% used${freeLabel}` };
     }
     if (cpu >= settings.cpuAlertThreshold || ram >= settings.ramAlertThreshold) {
       return {
@@ -296,9 +425,12 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         (a, b) =>
           new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime(),
       )
-      .slice(0, 40);
+      .slice(0, 60);
 
     const openAlerts = alerts.filter((a) => a.status !== 'RESOLVED');
+    const pendingAuthorizations = commands.filter(
+      (c) => c.status === 'PENDING_AUTHORIZATION',
+    );
     const summary = {
       totalDevices: devices.length,
       onlineCount: devices.filter((d) => d.status === 'ONLINE').length,
@@ -309,6 +441,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       pendingCommandsCount: commands.filter(
         (c) => c.status === 'PENDING' || c.status === 'RUNNING',
       ).length,
+      pendingAuthorizationsCount: pendingAuthorizations.length,
     };
 
     const safeSettings =
@@ -321,6 +454,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       devices,
       alerts,
       recentCommands: commands,
+      pendingAuthorizations,
       settings: safeSettings,
     };
   }
@@ -352,6 +486,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       probeTarget,
       company: String(data?.company || 'SCI').trim(),
       department: String(data?.department || '').trim(),
+      ownerRole: String(data?.ownerRole || '').trim(),
       assignedToName: String(data?.assignedToName || '').trim(),
       assignedToEmail: String(data?.assignedToEmail || '').trim().toLowerCase(),
       ipAddress: String(data?.ipAddress || '').trim(),
@@ -364,6 +499,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       processor: String(data?.processor || '').trim(),
       ramTotalGb: data?.ramTotalGb ? Number(data.ramTotalGb) : null,
       diskTotalGb: data?.diskTotalGb ? Number(data.diskTotalGb) : null,
+      drives: [],
       assetId: String(data?.assetId || '').trim(),
       assetTag: String(data?.assetTag || '').trim(),
       status: 'UNKNOWN' as RmmDeviceStatus,
@@ -400,6 +536,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       'probeTarget',
       'company',
       'department',
+      'ownerRole',
       'assignedToName',
       'assignedToEmail',
       'ipAddress',
@@ -546,7 +683,9 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     const status: RmmDeviceStatus = probeResult.ok ? 'ONLINE' : 'CRITICAL';
     const updates = {
       status,
-      statusReason: probeResult.ok ? `Healthy (${probeResult.latencyMs}ms)` : probeResult.error || 'Probe failed',
+      statusReason: probeResult.ok
+        ? `Healthy (${probeResult.latencyMs}ms)`
+        : probeResult.error || 'Probe failed',
       lastProbeStatus: probeResult.ok ? 'UP' : 'DOWN',
       lastProbeError: probeResult.error || null,
       lastProbedAt: now,
@@ -639,7 +778,8 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       displayName: device.displayName || device.hostname,
       company: device.company || 'SCI',
       department: device.department || '',
-      assignedToName: device.assignedToName || '',
+      ownerRole: device.ownerRole || '',
+      assignedToName: device.assignedToName || device.loggedInUser || '',
       assignedToEmail: device.assignedToEmail || '',
       metricKey,
       severity,
@@ -653,7 +793,6 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
 
     await this.firebaseService.doc(this.ALERTS_COL, id).set(alert);
 
-    // Notify IT Staff over real-time WebSocket
     await this.notificationsService
       .notifyRoles([Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT], {
         title: `RMM ${severity}: ${alert.displayName}`,
@@ -773,6 +912,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
           `Automated RMM Monitoring Alert\n` +
           `----------------------------------------\n` +
           `Device / Host : ${alert.displayName} (${alert.hostname})\n` +
+          `User / Owner  : ${alert.assignedToName || device?.loggedInUser || 'N/A'}\n` +
           `Company/Dept  : ${alert.company || 'SCI'}${alert.department ? ` • ${alert.department}` : ''}\n` +
           `IP Address    : ${device?.ipAddress || 'N/A'}\n` +
           `OS / Model    : ${device?.osName || 'N/A'} ${device?.model ? `(${device.model})` : ''}\n` +
@@ -836,7 +976,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
 
   async queueCommand(
     deviceId: string,
-    body: { command: string; presetName?: string },
+    body: { command: string; presetName?: string; kind?: string },
     user: any,
   ) {
     const devSnap = await this.firebaseService.doc(this.DEVICES_COL, deviceId).get();
@@ -854,6 +994,8 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       id,
       deviceId,
       hostname: dev.hostname || dev.displayName,
+      displayName: dev.displayName || dev.hostname,
+      kind: body?.kind || 'COMMAND',
       presetName: String(body?.presetName || 'Custom Command').trim(),
       command: commandText,
       status: 'PENDING',
@@ -868,6 +1010,173 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
 
     await this.firebaseService.doc(this.COMMANDS_COL, id).set(record);
     return record;
+  }
+
+  // Phase 1 of Real-World Workflow: Technician runs safe read-only remote investigation
+  async queueInvestigation(deviceId: string, user: any) {
+    return this.queueCommand(
+      deviceId,
+      {
+        command: INVESTIGATION_SCRIPT,
+        presetName: 'Remote Disk & System Investigation',
+        kind: 'INVESTIGATION',
+      },
+      user,
+    );
+  }
+
+  // Phase 2 of Real-World Workflow: Authorized Cleanup (Direct for IT_MANAGER/SYSTEM_ADMIN, or Approval Request for IT_ASSISTANT)
+  async requestOrRunAuthorizedCleanup(
+    deviceId: string,
+    body: {
+      scope?: CleanupScope;
+      reason?: string;
+      alertId?: string;
+      ticketId?: string;
+    },
+    user: any,
+  ) {
+    const devSnap = await this.firebaseService.doc(this.DEVICES_COL, deviceId).get();
+    if (!devSnap.exists) throw new NotFoundException('Monitored device not found');
+
+    const scope: CleanupScope =
+      body?.scope && CLEANUP_SCRIPTS[body.scope]
+        ? body.scope
+        : 'SAFE_SYSTEM_CACHE';
+    const reason = String(body?.reason || '').trim();
+    if (!reason) {
+      throw new BadRequestException(
+        'Authorization reason is required before running or requesting remote cleanup.',
+      );
+    }
+
+    const template = CLEANUP_SCRIPTS[scope];
+    const dev: any = devSnap.data();
+    const isApprover =
+      user?.role === Role.SYSTEM_ADMIN || user?.role === Role.IT_MANAGER;
+
+    const id = `rmm-cmd-${uuidv4().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    const actorName = user?.displayName || user?.email || 'IT Technician';
+
+    const record: any = {
+      id,
+      deviceId,
+      hostname: dev.hostname || dev.displayName,
+      displayName: dev.displayName || dev.hostname,
+      kind: 'AUTHORIZED_CLEANUP',
+      cleanupScope: scope,
+      presetName: template.title,
+      command: template.command,
+      authorizationReason: reason,
+      alertId: body?.alertId || null,
+      ticketId: body?.ticketId || null,
+      status: isApprover ? 'PENDING' : 'PENDING_AUTHORIZATION',
+      requestedById: user?.sub || '',
+      requestedByName: actorName,
+      requestedByRole: user?.role || '',
+      authorizedById: isApprover ? user?.sub || '' : null,
+      authorizedByName: isApprover ? actorName : null,
+      authorizedByRole: isApprover ? user?.role : null,
+      authorizedAt: isApprover ? now : null,
+      stdout: '',
+      stderr: '',
+      exitCode: null,
+      createdById: user?.sub || '',
+      createdByName: actorName,
+      createdAt: now,
+      completedAt: null,
+    };
+
+    await this.firebaseService.doc(this.COMMANDS_COL, id).set(record);
+
+    if (!isApprover) {
+      await this.notificationsService
+        .notifyRoles([Role.SYSTEM_ADMIN, Role.IT_MANAGER], {
+          title: `RMM Cleanup Authorization Needed: ${dev.displayName || dev.hostname}`,
+          message: `${actorName} requested authorized cleanup (${template.title}) on ${dev.displayName || dev.hostname}. Reason: ${reason}`,
+          type: 'RMM_CLEANUP_APPROVAL',
+          referenceId: id,
+          referenceType: 'rmm',
+        })
+        .catch(() => {});
+    }
+
+    return record;
+  }
+
+  async authorizeCleanupCommand(cmdId: string, user: any) {
+    if (user?.role !== Role.SYSTEM_ADMIN && user?.role !== Role.IT_MANAGER) {
+      throw new ForbiddenException(
+        'Only IT Manager or System Admin can authorize remote cleanup commands.',
+      );
+    }
+
+    const ref = this.firebaseService.doc(this.COMMANDS_COL, cmdId);
+    const snap = await ref.get();
+    if (!snap.exists) throw new NotFoundException('RMM command not found');
+
+    const cmd: any = snap.data();
+    if (cmd.status !== 'PENDING_AUTHORIZATION') {
+      throw new BadRequestException(
+        `Command is in status "${cmd.status}", not waiting for authorization.`,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const approverName = user?.displayName || user?.email || 'IT Manager';
+    const updates = {
+      status: 'PENDING',
+      authorizedById: user?.sub || '',
+      authorizedByName: approverName,
+      authorizedByRole: user?.role || '',
+      authorizedAt: now,
+    };
+
+    await ref.set(updates, { merge: true });
+
+    if (cmd.requestedById && cmd.requestedById !== user?.sub) {
+      await this.notificationsService
+        .sendNotification({
+          userId: cmd.requestedById,
+          title: `Cleanup Authorized: ${cmd.displayName || cmd.hostname}`,
+          message: `${approverName} authorized your cleanup (${cmd.presetName}). It will execute on next agent check-in.`,
+          type: 'RMM_ALERT',
+          referenceId: cmd.deviceId,
+          referenceType: 'rmm',
+        })
+        .catch(() => {});
+    }
+
+    return { id: cmdId, ...cmd, ...updates };
+  }
+
+  async rejectCleanupCommand(cmdId: string, user: any, note?: string) {
+    if (user?.role !== Role.SYSTEM_ADMIN && user?.role !== Role.IT_MANAGER) {
+      throw new ForbiddenException(
+        'Only IT Manager or System Admin can reject cleanup requests.',
+      );
+    }
+
+    const ref = this.firebaseService.doc(this.COMMANDS_COL, cmdId);
+    const snap = await ref.get();
+    if (!snap.exists) throw new NotFoundException('RMM command not found');
+
+    const cmd: any = snap.data();
+    if (cmd.status !== 'PENDING_AUTHORIZATION') {
+      throw new BadRequestException('Only pending authorization requests can be rejected.');
+    }
+
+    const now = new Date().toISOString();
+    const updates = {
+      status: 'REJECTED',
+      rejectedByName: user?.displayName || user?.email || 'IT Manager',
+      rejectionReason: String(note || 'Declined by IT Manager').trim(),
+      completedAt: now,
+    };
+
+    await ref.set(updates, { merge: true });
+    return { id: cmdId, ...cmd, ...updates };
   }
 
   async syncDeviceToAsset(deviceId: string) {
@@ -954,7 +1263,12 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
           : dev.deviceType === 'NETWORK'
           ? 'Switch'
           : 'Desktop',
-      type: dev.deviceType === 'LAPTOP' ? 'LAPTOP' : dev.deviceType === 'SERVER' ? 'SERVER' : 'DESKTOP',
+      type:
+        dev.deviceType === 'LAPTOP'
+          ? 'LAPTOP'
+          : dev.deviceType === 'SERVER'
+          ? 'SERVER'
+          : 'DESKTOP',
       computerName: dev.hostname || '',
       model: dev.model || dev.displayName || '',
       serialNumber: dev.serialNumber || '',
@@ -994,6 +1308,91 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  private async resolveOwnerAndAssetContext(payload: any, prev: any) {
+    const norm = (v?: string) => String(v || '').trim().toLowerCase();
+    let assetId = prev.assetId || '';
+    let assetTag = prev.assetTag || '';
+    let assignedToName = String(payload?.assignedToName || prev.assignedToName || '').trim();
+    let assignedToEmail = String(payload?.assignedToEmail || prev.assignedToEmail || '')
+      .trim()
+      .toLowerCase();
+    let company = String(payload?.company || prev.company || '').trim();
+    let department = String(payload?.department || prev.department || '').trim();
+    let ownerRole = String(payload?.ownerRole || prev.ownerRole || '').trim();
+
+    try {
+      // 1. Try matching existing IT asset by serialNumber, hostname, or macAddress
+      if (!assetId || !assignedToName) {
+        const assetsSnap = await this.firebaseService.collection('assets').get();
+        const serial = norm(payload?.serialNumber || prev.serialNumber);
+        const host = norm(payload?.hostname || prev.hostname);
+        const mac = norm(payload?.macAddress || prev.macAddress);
+
+        const matchedAsset = assetsSnap.docs.find((d) => {
+          const a: any = d.data();
+          if (serial && serial.length > 2 && norm(a.serialNumber) === serial) return true;
+          if (host && host.length > 2 && norm(a.computerName) === host) return true;
+          if (mac && mac.length > 5 && norm(a.macAddress) === mac) return true;
+          return false;
+        });
+
+        if (matchedAsset) {
+          const a: any = matchedAsset.data();
+          assetId = matchedAsset.id;
+          assetTag = a.assetCode || a.assetTag || assetTag;
+          if (!assignedToName && a.assignedToName) assignedToName = a.assignedToName;
+          if (!assignedToEmail && a.assignedToEmail) assignedToEmail = String(a.assignedToEmail).toLowerCase();
+          if (!company && a.company) company = a.company;
+          if (!department && (a.departmentName || a.department)) {
+            department = a.departmentName || a.department;
+          }
+        }
+      }
+
+      // 2. Try matching User account (Employee or HOD) by email or Windows loggedInUser prefix
+      const rawLogin = String(payload?.loggedInUser || prev.loggedInUser || '').trim();
+      const shortUser = rawLogin.includes('\\') ? rawLogin.split('\\').pop() || '' : rawLogin;
+      if (assignedToEmail || shortUser) {
+        const usersSnap = await this.firebaseService.collection('users').get();
+        const matchedUser = usersSnap.docs.find((d) => {
+          const u: any = d.data();
+          if (assignedToEmail && norm(u.email) === assignedToEmail) return true;
+          if (shortUser && shortUser.length >= 3) {
+            const uEmailPrefix = norm(u.email).split('@')[0];
+            const uDisplay = norm(u.displayName);
+            if (uEmailPrefix === norm(shortUser) || uDisplay.includes(norm(shortUser))) {
+              return true;
+            }
+          }
+          return false;
+        });
+
+        if (matchedUser) {
+          const u: any = matchedUser.data();
+          if (!assignedToName) assignedToName = u.displayName || '';
+          if (!assignedToEmail) assignedToEmail = String(u.email || '').toLowerCase();
+          if (!company && u.company) company = u.company;
+          if (!department && (u.departmentName || u.department)) {
+            department = u.departmentName || u.department;
+          }
+          if (!ownerRole && u.role) ownerRole = u.role;
+        }
+      }
+    } catch (err) {
+      this.logger.warn(`Owner/asset matching skipped: ${err}`);
+    }
+
+    return {
+      assetId,
+      assetTag,
+      assignedToName,
+      assignedToEmail,
+      company: company || 'SCI',
+      department,
+      ownerRole,
+    };
+  }
+
   // Public Agent Endpoint Handler: Endpoint checks in with telemetry & receives pending commands
   async handleAgentCheckin(payload: any) {
     const hostname = String(payload?.hostname || '').trim();
@@ -1009,10 +1408,18 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     const existingDoc = snap.docs.find((d) => {
       const data: any = d.data();
       if (payload?.deviceId && d.id === payload.deviceId) return true;
-      if (payload?.serialNumber && data.serialNumber && norm(data.serialNumber) === norm(payload.serialNumber)) {
+      if (
+        payload?.serialNumber &&
+        data.serialNumber &&
+        norm(data.serialNumber) === norm(payload.serialNumber)
+      ) {
         return true;
       }
-      if (payload?.macAddress && data.macAddress && norm(data.macAddress) === norm(payload.macAddress)) {
+      if (
+        payload?.macAddress &&
+        data.macAddress &&
+        norm(data.macAddress) === norm(payload.macAddress)
+      ) {
         return true;
       }
       return norm(data.hostname) === norm(hostname);
@@ -1021,18 +1428,59 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     const id = existingDoc ? existingDoc.id : `rmm-${uuidv4().slice(0, 10)}`;
     const prev: any = existingDoc ? existingDoc.data() : {};
 
+    const drives: RmmDriveInfo[] = Array.isArray(payload?.drives)
+      ? payload.drives
+          .filter((dr: any) => dr && dr.drive)
+          .map((dr: any) => ({
+            drive: String(dr.drive),
+            label: String(dr.label || ''),
+            totalGb: Number(dr.totalGb || 0),
+            freeGb: Number(dr.freeGb || 0),
+            usedPercent: Number(dr.usedPercent || 0),
+          }))
+      : prev.drives || [];
+
+    const highestDrive = drives.reduce<RmmDriveInfo | null>(
+      (max, d) => (!max || d.usedPercent > max.usedPercent ? d : max),
+      null,
+    );
+
     const metrics = {
-      cpuPercent: payload?.cpuPercent !== undefined ? Number(payload.cpuPercent) : prev.metrics?.cpuPercent ?? 0,
+      cpuPercent:
+        payload?.cpuPercent !== undefined
+          ? Number(payload.cpuPercent)
+          : prev.metrics?.cpuPercent ?? 0,
       ramUsedPercent:
-        payload?.ramUsedPercent !== undefined ? Number(payload.ramUsedPercent) : prev.metrics?.ramUsedPercent ?? 0,
+        payload?.ramUsedPercent !== undefined
+          ? Number(payload.ramUsedPercent)
+          : prev.metrics?.ramUsedPercent ?? 0,
       diskUsedPercent:
-        payload?.diskUsedPercent !== undefined ? Number(payload.diskUsedPercent) : prev.metrics?.diskUsedPercent ?? 0,
+        payload?.diskUsedPercent !== undefined
+          ? Number(payload.diskUsedPercent)
+          : highestDrive
+          ? highestDrive.usedPercent
+          : prev.metrics?.diskUsedPercent ?? 0,
+      diskFreeGb:
+        payload?.diskFreeGb !== undefined
+          ? Number(payload.diskFreeGb)
+          : highestDrive
+          ? highestDrive.freeGb
+          : prev.metrics?.diskFreeGb ?? null,
       uptimeSeconds:
-        payload?.uptimeSeconds !== undefined ? Number(payload.uptimeSeconds) : prev.metrics?.uptimeSeconds ?? 0,
+        payload?.uptimeSeconds !== undefined
+          ? Number(payload.uptimeSeconds)
+          : prev.metrics?.uptimeSeconds ?? 0,
       pendingUpdates:
-        payload?.pendingUpdates !== undefined ? Number(payload.pendingUpdates) : prev.metrics?.pendingUpdates ?? 0,
-      latencyMs: payload?.latencyMs !== undefined ? Number(payload.latencyMs) : prev.metrics?.latencyMs ?? null,
+        payload?.pendingUpdates !== undefined
+          ? Number(payload.pendingUpdates)
+          : prev.metrics?.pendingUpdates ?? 0,
+      latencyMs:
+        payload?.latencyMs !== undefined
+          ? Number(payload.latencyMs)
+          : prev.metrics?.latencyMs ?? null,
     };
+
+    const ownerContext = await this.resolveOwnerAndAssetContext(payload, prev);
 
     const nextDevice: any = {
       ...prev,
@@ -1041,10 +1489,13 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       displayName: String(payload?.displayName || prev.displayName || hostname).trim(),
       deviceType: payload?.deviceType || prev.deviceType || 'WORKSTATION',
       monitorType: 'AGENT',
-      company: String(payload?.company || prev.company || 'SCI').trim(),
-      department: String(payload?.department || prev.department || '').trim(),
-      assignedToName: String(payload?.assignedToName || prev.assignedToName || '').trim(),
-      assignedToEmail: String(payload?.assignedToEmail || prev.assignedToEmail || '').trim().toLowerCase(),
+      company: ownerContext.company,
+      department: ownerContext.department,
+      ownerRole: ownerContext.ownerRole,
+      assignedToName: ownerContext.assignedToName,
+      assignedToEmail: ownerContext.assignedToEmail,
+      assetId: ownerContext.assetId,
+      assetTag: ownerContext.assetTag,
       loggedInUser: String(payload?.loggedInUser || prev.loggedInUser || '').trim(),
       ipAddress: String(payload?.ipAddress || prev.ipAddress || '').trim(),
       macAddress: String(payload?.macAddress || prev.macAddress || '').trim(),
@@ -1056,10 +1507,11 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       processor: String(payload?.processor || prev.processor || '').trim(),
       ramTotalGb: payload?.ramTotalGb ? Number(payload.ramTotalGb) : prev.ramTotalGb ?? null,
       diskTotalGb: payload?.diskTotalGb ? Number(payload.diskTotalGb) : prev.diskTotalGb ?? null,
+      drives,
       softwareInventory: Array.isArray(payload?.softwareInventory)
         ? payload.softwareInventory.slice(0, 40)
         : prev.softwareInventory || [],
-      agentVersion: String(payload?.agentVersion || prev.agentVersion || '1.0.0'),
+      agentVersion: String(payload?.agentVersion || prev.agentVersion || '1.1.0'),
       metrics,
       lastSeenAt: now,
       updatedAt: now,
@@ -1075,13 +1527,22 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     // Clear offline alerts since device just checked in
     await this.resolveDeviceAlerts(id, ['OFFLINE', 'PROBE_DOWN']);
 
-    // Evaluate threshold alerts
-    if (metrics.diskUsedPercent >= settings.diskAlertThreshold) {
+    // Evaluate low disk space (per-drive or overall)
+    const lowDrive = drives.find((dr) => dr.usedPercent >= settings.diskAlertThreshold);
+    if (metrics.diskUsedPercent >= settings.diskAlertThreshold || lowDrive) {
+      const targetDriveName = lowDrive?.drive || 'System Drive';
+      const targetPct = lowDrive?.usedPercent ?? metrics.diskUsedPercent;
+      const freeText =
+        lowDrive !== undefined
+          ? `${lowDrive.freeGb} GB free of ${lowDrive.totalGb} GB`
+          : metrics.diskFreeGb !== null
+          ? `${metrics.diskFreeGb} GB free`
+          : '';
       await this.ensureAlert(
         nextDevice,
         'HIGH_DISK',
         'CRITICAL',
-        `Disk usage on ${nextDevice.displayName} reached ${metrics.diskUsedPercent}% (threshold ${settings.diskAlertThreshold}%)`,
+        `Low Disk Space on ${nextDevice.displayName} (${targetDriveName}): ${targetPct}% used${freeText ? ` — ${freeText}` : ''}. Remote investigation & authorized cleanup recommended.`,
       );
     } else {
       await this.resolveDeviceAlerts(id, ['HIGH_DISK']);
@@ -1113,14 +1574,30 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     if (Array.isArray(payload?.commandResults)) {
       for (const res of payload.commandResults) {
         if (!res?.commandId) continue;
+        const stdout = String(res.stdout || '').slice(0, 12000);
+        const stderr = String(res.stderr || '').slice(0, 5000);
+        const exitCode = Number(res.exitCode ?? 0);
+
+        const summaryMatch = stdout.match(
+          /\[CLEANUP_SUMMARY\]\s+beforeFreeGb=([\d.]+)\s+afterFreeGb=([\d.]+)\s+reclaimedGb=([-\d.]+)/,
+        );
+        const cleanupSummary = summaryMatch
+          ? {
+              beforeFreeGb: Number(summaryMatch[1]),
+              afterFreeGb: Number(summaryMatch[2]),
+              reclaimedGb: Number(summaryMatch[3]),
+            }
+          : null;
+
         await this.firebaseService
           .doc(this.COMMANDS_COL, String(res.commandId))
           .set(
             {
-              status: Number(res.exitCode ?? 0) === 0 ? 'COMPLETED' : 'FAILED',
-              stdout: String(res.stdout || '').slice(0, 10000),
-              stderr: String(res.stderr || '').slice(0, 5000),
-              exitCode: Number(res.exitCode ?? 0),
+              status: exitCode === 0 ? 'COMPLETED' : 'FAILED',
+              stdout,
+              stderr,
+              exitCode,
+              ...(cleanupSummary ? { cleanupSummary } : {}),
               completedAt: now,
             },
             { merge: true },
@@ -1129,7 +1606,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    // Return any pending commands for this agent to run
+    // Return any PENDING (already authorized) commands for this agent to run
     const cmdSnap = await this.firebaseService
       .collection(this.COMMANDS_COL)
       .where('deviceId', '==', id)
@@ -1251,57 +1728,78 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     return { ok: true, processed: updated };
   }
 
-  async getAgentScripts(serverOrigin: string) {
-    const settings = await this.getSettings();
-    const base = serverOrigin.replace(/\/+$/, '');
-    const key = settings.enrollmentKey;
+  private buildWindowsAgentScript(
+    serverBase: string,
+    key: string,
+    opts?: { company?: string; department?: string; ownerRole?: string },
+  ): string {
+    const company = (opts?.company || 'SCI').replace(/"/g, '');
+    const department = (opts?.department || '').replace(/"/g, '');
+    const ownerRole = (opts?.ownerRole || '').replace(/"/g, '');
 
-    const windowsPs1 = `# Steradian Capital RMM Endpoint Agent (Windows PowerShell)
-# Run once to push live telemetry & execute queued commands, or register as a 1-minute Scheduled Task.
-$ServerUrl = "${base}/api/rmm/agent/checkin"
-$AgentKey  = "${key}"
-$Company   = "SCI"
+    return `# Steradian Capital Persistent RMM Endpoint Agent v1.1.0 (Employee & HOD Laptops/PCs)
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ServerUrl  = "${serverBase}/api/rmm/agent/checkin"
+$AgentKey   = "${key}"
+$Company    = "${company}"
+$Department = "${department}"
+$OwnerRole  = "${ownerRole}"
 
 $cs   = Get-CimInstance Win32_ComputerSystem
 $os   = Get-CimInstance Win32_OperatingSystem
 $cpu  = Get-CimInstance Win32_Processor | Select-Object -First 1
 $bios = Get-CimInstance Win32_BIOS
-$disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
 $net  = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike "127.*" -and $_.PrefixOrigin -ne "WellKnown" } | Select-Object -First 1
 $mac  = (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1).MacAddress
 
+$drives = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
+  $t = if ($_.Size -gt 0) { [math]::Round($_.Size / 1GB, 2) } else { 0 }
+  $f = if ($_.FreeSpace -gt 0) { [math]::Round($_.FreeSpace / 1GB, 2) } else { 0 }
+  $u = if ($_.Size -gt 0) { [math]::Round((($_.Size - $_.FreeSpace) / $_.Size) * 100, 1) } else { 0 }
+  @{ drive = $_.DeviceID; label = "$($_.VolumeName)"; totalGb = $t; freeGb = $f; usedPercent = $u }
+})
+
+$sysDrive = $drives | Where-Object { $_.drive -eq "C:" } | Select-Object -First 1
+if (-not $sysDrive -and $drives.Count -gt 0) { $sysDrive = $drives[0] }
+$maxUsedDrive = $drives | Sort-Object usedPercent -Descending | Select-Object -First 1
+
 $ramTotal = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
 $ramUsed  = [math]::Round((($cs.TotalPhysicalMemory - ($os.FreePhysicalMemory * 1KB)) / $cs.TotalPhysicalMemory) * 100, 1)
-$diskTotal = if ($disk) { [math]::Round($disk.Size / 1GB, 1) } else { 0 }
-$diskUsed  = if ($disk -and $disk.Size -gt 0) { [math]::Round((($disk.Size - $disk.FreeSpace) / $disk.Size) * 100, 1) } else { 0 }
+$diskTotal = if ($sysDrive) { $sysDrive.totalGb } else { 0 }
+$diskFree  = if ($maxUsedDrive) { $maxUsedDrive.freeGb } else { 0 }
+$diskUsed  = if ($maxUsedDrive) { $maxUsedDrive.usedPercent } else { 0 }
 $uptimeSec = [int]((Get-Date) - $os.LastBootUpTime).TotalSeconds
 
 $body = @{
-  hostname       = $env:COMPUTERNAME
-  deviceType     = if ($cs.PCSystemType -eq 2) { "LAPTOP" } elseif ($os.ProductType -ne 1) { "SERVER" } else { "WORKSTATION" }
-  company        = $Company
-  loggedInUser   = $cs.UserName
-  ipAddress      = $net.IPAddress
-  macAddress     = $mac
-  osName         = $os.Caption
-  osVersion      = $os.Version
-  manufacturer   = $cs.Manufacturer
-  model          = $cs.Model
-  serialNumber   = $bios.SerialNumber
-  processor      = $cpu.Name
-  ramTotalGb     = $ramTotal
-  diskTotalGb    = $diskTotal
-  cpuPercent     = [math]::Round(($cpu.LoadPercentage | Measure-Object -Average).Average, 1)
-  ramUsedPercent = $ramUsed
-  diskUsedPercent= $diskUsed
-  uptimeSeconds  = $uptimeSec
-  agentVersion   = "1.0.0"
-} | ConvertTo-Json -Depth 4
+  hostname        = $env:COMPUTERNAME
+  deviceType      = if ($cs.PCSystemType -eq 2) { "LAPTOP" } elseif ($os.ProductType -ne 1) { "SERVER" } else { "WORKSTATION" }
+  company         = $Company
+  department      = $Department
+  ownerRole       = $OwnerRole
+  loggedInUser    = $cs.UserName
+  ipAddress       = $net.IPAddress
+  macAddress      = $mac
+  osName          = $os.Caption
+  osVersion       = $os.Version
+  manufacturer    = $cs.Manufacturer
+  model           = $cs.Model
+  serialNumber    = $bios.SerialNumber
+  processor       = $cpu.Name
+  ramTotalGb      = $ramTotal
+  diskTotalGb     = $diskTotal
+  diskFreeGb      = $diskFree
+  drives          = $drives
+  cpuPercent      = [math]::Round(($cpu.LoadPercentage | Measure-Object -Average).Average, 1)
+  ramUsedPercent  = $ramUsed
+  diskUsedPercent = $diskUsed
+  uptimeSeconds   = $uptimeSec
+  agentVersion    = "1.1.0"
+} | ConvertTo-Json -Depth 5
 
 $headers = @{ "x-rmm-key" = $AgentKey; "Content-Type" = "application/json" }
 $resp = Invoke-RestMethod -Uri $ServerUrl -Method Post -Headers $headers -Body $body
 
-# Execute any queued remote commands from IT Portal
+# Execute any queued Investigation or Authorized Cleanup commands
 if ($resp.data.pendingCommands) {
   $cmdResults = @()
   foreach ($cmd in $resp.data.pendingCommands) {
@@ -1313,19 +1811,88 @@ if ($resp.data.pendingCommands) {
     }
   }
   if ($cmdResults.Count -gt 0) {
-    $ackBody = @{ hostname = $env:COMPUTERNAME; commandResults = $cmdResults } | ConvertTo-Json -Depth 4
+    # Re-read disk stats right after cleanup/command
+    $postDrives = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
+      $t = if ($_.Size -gt 0) { [math]::Round($_.Size / 1GB, 2) } else { 0 }
+      $f = if ($_.FreeSpace -gt 0) { [math]::Round($_.FreeSpace / 1GB, 2) } else { 0 }
+      $u = if ($_.Size -gt 0) { [math]::Round((($_.Size - $_.FreeSpace) / $_.Size) * 100, 1) } else { 0 }
+      @{ drive = $_.DeviceID; label = "$($_.VolumeName)"; totalGb = $t; freeGb = $f; usedPercent = $u }
+    })
+    $postMax = $postDrives | Sort-Object usedPercent -Descending | Select-Object -First 1
+    $ackBody = @{
+      hostname        = $env:COMPUTERNAME
+      drives          = $postDrives
+      diskFreeGb      = if ($postMax) { $postMax.freeGb } else { $diskFree }
+      diskUsedPercent = if ($postMax) { $postMax.usedPercent } else { $diskUsed }
+      commandResults  = $cmdResults
+    } | ConvertTo-Json -Depth 5
     Invoke-RestMethod -Uri $ServerUrl -Method Post -Headers $headers -Body $ackBody | Out-Null
   }
 }
-Write-Host "RMM Check-in OK ($($env:COMPUTERNAME)) -> Status: $($resp.data.status)"`;
+Write-Host "SCI RMM Check-in OK ($($env:COMPUTERNAME)) -> Status: $($resp.data.status)"`;
+  }
+
+  async buildWindowsInstallerScript(
+    serverOrigin: string,
+    opts?: { company?: string; department?: string; ownerRole?: string },
+  ): Promise<string> {
+    const settings = await this.getSettings();
+    const base = serverOrigin.replace(/\/+$/, '');
+    const agentBody = this.buildWindowsAgentScript(base, settings.enrollmentKey, opts);
+
+    return `# Steradian Capital RMM — Silent Windows Installer (Deploy to Employee & HOD PCs/Laptops)
+# Installs background agent at C:\\ProgramData\\SCI-RMM\\sci-rmm-agent.ps1 & runs every 1 minute silently.
+$ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$InstallDir = "C:\\ProgramData\\SCI-RMM"
+$AgentFile  = "$InstallDir\\sci-rmm-agent.ps1"
+$TaskName   = "SCI-RMM-Agent"
+
+if (-not (Test-Path $InstallDir)) {
+  New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+}
+
+@'
+${agentBody}
+'@ | Set-Content -Path $AgentFile -Encoding UTF8
+
+$Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"$AgentFile\`""
+$TriggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+$TriggerBoot   = New-ScheduledTaskTrigger -AtStartup
+$Settings      = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($IsAdmin) {
+  $Principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+  Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger @($TriggerRepeat, $TriggerBoot) -Principal $Principal -Settings $Settings -Force | Out-Null
+} else {
+  Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $TriggerRepeat -Settings $Settings -Force | Out-Null
+}
+
+# Execute immediate first check-in
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $AgentFile
+Write-Host "SCI RMM Agent installed & running every 1 minute as Scheduled Task '$TaskName'."`;
+  }
+
+  async getAgentScripts(serverOrigin: string) {
+    const settings = await this.getSettings();
+    const base = serverOrigin.replace(/\/+$/, '');
+    const key = settings.enrollmentKey;
+
+    const windowsPs1 = this.buildWindowsAgentScript(base, key);
+    const windowsInstallerPs1 = await this.buildWindowsInstallerScript(base);
+    const oneLineInstallCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "irm '${base}/api/rmm/agent/download/install-agent.ps1?key=${key}' | iex"`;
+    const uninstallPs1 = `# Uninstall SCI RMM Agent
+Unregister-ScheduledTask -TaskName "SCI-RMM-Agent" -Confirm:$false -ErrorAction SilentlyContinue
+Remove-Item -Path "C:\\ProgramData\\SCI-RMM" -Recurse -Force -ErrorAction SilentlyContinue
+Write-Host "SCI RMM Agent removed."`;
 
     const lanScannerPs1 = `# Steradian Capital Spiceworks-Style LAN Subnet Scanner (PowerShell)
-# Run on one IT workstation or server in each office subnet to discover & monitor LAN devices.
 $ScanUrl  = "${base}/api/rmm/agent/network-scan"
 $AgentKey = "${key}"
 $Company  = "SCI"
 $Subnet   = "192.168.1"   # Change to your office subnet prefix (e.g. 192.168.10)
-$Range    = 1..50         # Adjust IP range (1..254)
+$Range    = 1..50
 
 $hosts = @()
 foreach ($i in $Range) {
@@ -1351,21 +1918,31 @@ IP_ADDR=$(hostname -I 2>/dev/null | awk '{print $1}')
 OS_NAME=$(uname -s)
 OS_VER=$(uname -r)
 DISK_PCT=$(df -P / | awk 'NR==2 {gsub("%",""); print $5}')
+DISK_FREE_GB=$(df -BG / | awk 'NR==2 {gsub("G",""); print $4}')
 MEM_PCT=$(free 2>/dev/null | awk '/Mem:/ {printf "%.1f", $3/$2 * 100.0}')
 CPU_PCT=$(top -bn1 2>/dev/null | awk '/Cpu\\(s\\)/ {print 100 - $8}')
 
 curl -sS -X POST "$SERVER_URL" \\
   -H "Content-Type: application/json" \\
   -H "x-rmm-key: $AGENT_KEY" \\
-  -d "{\\"hostname\\":\\"$HOSTNAME\\",\\"deviceType\\":\\"SERVER\\",\\"ipAddress\\":\\"$IP_ADDR\\",\\"osName\\":\\"$OS_NAME\\",\\"osVersion\\":\\"$OS_VER\\",\\"cpuPercent\\":\${CPU_PCT:-0},\\"ramUsedPercent\\":\${MEM_PCT:-0},\\"diskUsedPercent\\":\${DISK_PCT:-0}}"`;
+  -d "{\\"hostname\\":\\"$HOSTNAME\\",\\"deviceType\\":\\"SERVER\\",\\"ipAddress\\":\\"$IP_ADDR\\",\\"osName\\":\\"$OS_NAME\\",\\"osVersion\\":\\"$OS_VER\\",\\"cpuPercent\\":\${CPU_PCT:-0},\\"ramUsedPercent\\":\${MEM_PCT:-0},\\"diskUsedPercent\\":\${DISK_PCT:-0},\\"diskFreeGb\\":\${DISK_FREE_GB:-0}}"`;
 
     return {
       enrollmentKey: key,
       checkinUrl: `${base}/api/rmm/agent/checkin`,
       networkScanUrl: `${base}/api/rmm/agent/network-scan`,
+      installerDownloadUrl: `${base}/api/rmm/agent/download/install-agent.ps1?key=${key}`,
+      oneLineInstallCmd,
+      windowsInstallerPs1,
+      uninstallPs1,
       windowsPs1,
       lanScannerPs1,
       linuxBash,
+      cleanupTemplates: Object.entries(CLEANUP_SCRIPTS).map(([scope, cfg]) => ({
+        scope,
+        title: cfg.title,
+        description: cfg.description,
+      })),
     };
   }
 }

@@ -28,6 +28,10 @@ import {
   Boxes,
   Globe,
   Clock,
+  Sparkles,
+  ShieldAlert,
+  Download,
+  UserCheck,
 } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '../../components/ui/card';
 import { Button } from '../../components/ui/button';
@@ -164,12 +168,27 @@ export function RmmPage() {
     offlineCount: 0,
     openAlertsCount: 0,
     pendingCommandsCount: 0,
+    pendingAuthorizationsCount: 0,
   });
   const [devices, setDevices] = useState<any[]>([]);
   const [alerts, setAlerts] = useState<any[]>([]);
+  const [pendingAuthorizations, setPendingAuthorizations] = useState<any[]>([]);
   const [settings, setSettings] = useState<any>(null);
   const [scripts, setScripts] = useState<any>(null);
   const [copiedScriptKey, setCopiedScriptKey] = useState<string | null>(null);
+
+  // Fleet rollout installer options (Employee & HOD)
+  const [deployCompany, setDeployCompany] = useState('SCI');
+  const [deployDepartment, setDeployDepartment] = useState('');
+  const [deployRole, setDeployRole] = useState<'EMPLOYEE' | 'HOD' | ''>('EMPLOYEE');
+
+  // Investigation & Authorized Cleanup state
+  const [investigatingId, setInvestigatingId] = useState<string | null>(null);
+  const [cleanupScope, setCleanupScope] = useState('SAFE_SYSTEM_CACHE');
+  const [cleanupReason, setCleanupReason] = useState('');
+  const [cleanupAlertId, setCleanupAlertId] = useState<string | null>(null);
+  const [runningCleanup, setRunningCleanup] = useState(false);
+  const [authorizingCmdId, setAuthorizingCmdId] = useState<string | null>(null);
 
   // Filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -211,8 +230,15 @@ export function RmmPage() {
       const res = await api.get('/rmm/overview');
       const data = res.data || {};
       setSummary(data.summary || {});
-      setDevices(Array.isArray(data.devices) ? data.devices : []);
+      const list = Array.isArray(data.devices) ? data.devices : [];
+      setDevices(list);
       setAlerts(Array.isArray(data.alerts) ? data.alerts : []);
+      setPendingAuthorizations(
+        Array.isArray(data.pendingAuthorizations) ? data.pendingAuthorizations : [],
+      );
+      setSelectedDevice((prev: any) =>
+        prev ? list.find((item: any) => item.id === prev.id) || prev : null,
+      );
       if (data.settings) {
         setSettings(data.settings);
         setSettingsDraft(data.settings);
@@ -242,7 +268,7 @@ export function RmmPage() {
 
     const s = getSocket();
     const onNotif = (payload: any) => {
-      if (payload?.type === 'RMM_ALERT') {
+      if (payload?.type === 'RMM_ALERT' || payload?.type === 'RMM_CLEANUP_APPROVAL') {
         fetchOverview();
       }
     };
@@ -381,10 +407,12 @@ export function RmmPage() {
     }
   };
 
-  const openDeviceModal = async (device: any) => {
+  const openDeviceModal = async (device: any, cleanupPreset?: { alertId?: string; reason?: string }) => {
     setSelectedDevice(device);
     setCommandInput('');
     setPresetName('Custom Command');
+    setCleanupAlertId(cleanupPreset?.alertId || null);
+    setCleanupReason(cleanupPreset?.reason || '');
     try {
       setLoadingCommands(true);
       const res = await api.get(`/rmm/devices/${device.id}/commands`);
@@ -393,6 +421,120 @@ export function RmmPage() {
       setDeviceCommands([]);
     } finally {
       setLoadingCommands(false);
+    }
+  };
+
+  const refreshSelectedCommands = async (deviceId: string) => {
+    try {
+      const res = await api.get(`/rmm/devices/${deviceId}/commands`);
+      setDeviceCommands(Array.isArray(res.data) ? res.data : []);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleInvestigateDevice = async (device: any, openModalFirst = false) => {
+    if (!device?.id) return;
+    try {
+      setInvestigatingId(device.id);
+      if (openModalFirst) {
+        await openDeviceModal(device);
+      }
+      const res = await api.post(`/rmm/devices/${device.id}/investigate`);
+      if (selectedDevice?.id === device.id || openModalFirst) {
+        setDeviceCommands((prev) => [res.data, ...prev]);
+      }
+      setBanner({
+        type: 'ok',
+        text: `Remote Disk & Process Investigation queued for ${device.displayName || device.hostname}. Results will populate on next check-in (~60s).`,
+      });
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Failed to queue remote investigation.',
+      });
+    } finally {
+      setInvestigatingId(null);
+    }
+  };
+
+  const handleAuthorizedCleanup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedDevice) return;
+    if (!cleanupReason.trim()) {
+      setBanner({
+        type: 'err',
+        text: 'Please provide an authorization reason before running or requesting cleanup.',
+      });
+      return;
+    }
+    try {
+      setRunningCleanup(true);
+      const res = await api.post(`/rmm/devices/${selectedDevice.id}/authorized-cleanup`, {
+        scope: cleanupScope,
+        reason: cleanupReason.trim(),
+        alertId: cleanupAlertId || undefined,
+      });
+      setDeviceCommands((prev) => [res.data, ...prev]);
+      setCleanupReason('');
+      setCleanupAlertId(null);
+      await fetchOverview();
+      setBanner({
+        type: 'ok',
+        text:
+          res.data?.status === 'PENDING_AUTHORIZATION'
+            ? `Cleanup authorization requested for ${selectedDevice.displayName}. IT Manager / System Admin notified.`
+            : `Authorized cleanup queued for ${selectedDevice.displayName}. It will run silently on next check-in (~60s).`,
+      });
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Failed to submit authorized cleanup.',
+      });
+    } finally {
+      setRunningCleanup(false);
+    }
+  };
+
+  const handleAuthorizeCommand = async (cmdId: string) => {
+    try {
+      setAuthorizingCmdId(cmdId);
+      await api.post(`/rmm/commands/${cmdId}/authorize`);
+      await fetchOverview();
+      if (selectedDevice?.id) {
+        await refreshSelectedCommands(selectedDevice.id);
+      }
+      setBanner({
+        type: 'ok',
+        text: 'Cleanup authorized and queued for endpoint execution on next check-in.',
+      });
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Failed to authorize cleanup.',
+      });
+    } finally {
+      setAuthorizingCmdId(null);
+    }
+  };
+
+  const handleRejectCommand = async (cmdId: string) => {
+    const reason = prompt('Optional rejection reason:') || '';
+    try {
+      setAuthorizingCmdId(cmdId);
+      await api.post(`/rmm/commands/${cmdId}/reject`, { reason });
+      await fetchOverview();
+      if (selectedDevice?.id) {
+        await refreshSelectedCommands(selectedDevice.id);
+      }
+      setBanner({ type: 'ok', text: 'Cleanup request declined.' });
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Failed to decline cleanup.',
+      });
+    } finally {
+      setAuthorizingCmdId(null);
     }
   };
 
@@ -487,6 +629,27 @@ export function RmmPage() {
     }
   };
 
+  const buildFleetInstallerUrls = () => {
+    const baseUrl = scripts?.installerDownloadUrl || '';
+    if (!baseUrl) return { downloadUrl: '', oneLineCmd: '' };
+    const params = new URLSearchParams();
+    if (deployCompany) params.set('company', deployCompany);
+    if (deployDepartment.trim()) params.set('department', deployDepartment.trim());
+    if (deployRole) params.set('ownerRole', deployRole);
+    const qs = params.toString();
+    const joinChar = baseUrl.includes('?') ? '&' : '?';
+    const downloadUrl = qs ? `${baseUrl}${joinChar}${qs}` : baseUrl;
+    const oneLineCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "irm '${downloadUrl}' | iex"`;
+    return { downloadUrl, oneLineCmd };
+  };
+
+  const { downloadUrl: fleetDownloadUrl, oneLineCmd: fleetOneLineCmd } = buildFleetInstallerUrls();
+
+  const selectedCompanyDepts = useMemo(() => {
+    const match = COMPANY_DEPARTMENT_DATA.find((c) => c.name === deployCompany);
+    return match?.departments || [];
+  }, [deployCompany]);
+
   return (
     <div className="space-y-5 font-['Inter',sans-serif]">
       {/* 1. Spiceworks-Style RMM Header */}
@@ -543,7 +706,7 @@ export function RmmPage() {
         </div>
 
         {/* KPI Cards */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 mt-4 pt-4 border-t border-white/10 text-xs">
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 mt-4 pt-4 border-t border-white/10 text-xs">
           <div className="bg-slate-950/50 rounded-xl p-3 border border-white/10">
             <span className="text-[10px] text-slate-400 uppercase font-bold block">Total Monitored</span>
             <span className="text-xl font-bold text-white">{summary.totalDevices || 0}</span>
@@ -568,8 +731,83 @@ export function RmmPage() {
             <span className="text-[10px] text-orange-300 uppercase font-bold block">Open Alerts</span>
             <span className="text-xl font-bold text-orange-300">{summary.openAlertsCount || 0}</span>
           </div>
+          <div className="bg-slate-950/50 rounded-xl p-3 border border-purple-500/30 col-span-2 sm:col-span-1">
+            <span className="text-[10px] text-purple-300 uppercase font-bold block">Cleanup Approvals</span>
+            <span className="text-xl font-bold text-purple-300">{summary.pendingAuthorizationsCount || 0}</span>
+          </div>
         </div>
       </div>
+
+      {/* Pending Cleanup Authorizations Banner */}
+      {pendingAuthorizations.length > 0 && (
+        <Card className="border-amber-300 bg-amber-50/70 shadow-sm">
+          <CardHeader className="py-3 border-b border-amber-200/80 flex flex-row items-center justify-between gap-2">
+            <CardTitle className="text-xs font-bold uppercase tracking-wider text-amber-950 flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 text-amber-700" />
+              <span>
+                Pending Cleanup Authorizations ({pendingAuthorizations.length})
+              </span>
+            </CardTitle>
+            <span className="text-[10px] font-semibold text-amber-800">
+              {isManagerOrAdmin
+                ? 'Manager / System Admin Approval Required'
+                : 'Waiting for IT Manager / System Admin Approval'}
+            </span>
+          </CardHeader>
+          <CardContent className="p-0 divide-y divide-amber-200/70">
+            {pendingAuthorizations.map((cmd) => (
+              <div
+                key={cmd.id}
+                className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-bold text-slate-900">
+                      {cmd.displayName || cmd.hostname}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-amber-200/70 text-amber-950 text-[10px] font-bold">
+                      {cmd.presetName}
+                    </span>
+                    <span className="text-[10px] text-slate-600">
+                      Requested by <strong>{cmd.requestedByName}</strong> •{' '}
+                      {formatTimeAgo(cmd.createdAt)}
+                    </span>
+                  </div>
+                  <p className="text-slate-700">
+                    <strong>Reason:</strong> {cmd.authorizationReason}
+                  </p>
+                </div>
+
+                {isManagerOrAdmin ? (
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                    <Button
+                      size="sm"
+                      isLoading={authorizingCmdId === cmd.id}
+                      onClick={() => handleAuthorizeCommand(cmd.id)}
+                      className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 mr-1" /> Authorize &amp; Execute
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      isLoading={authorizingCmdId === cmd.id}
+                      onClick={() => handleRejectCommand(cmd.id)}
+                      className="border-rose-300 text-rose-700 hover:bg-rose-50 text-xs"
+                    >
+                      Decline
+                    </Button>
+                  </div>
+                ) : (
+                  <span className="px-2.5 py-1 rounded-full bg-white border border-amber-300 text-amber-900 text-[10px] font-semibold shrink-0">
+                    Awaiting Manager Authorization
+                  </span>
+                )}
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
 
       {/* Feedback Banner */}
       {banner && (
@@ -728,8 +966,24 @@ export function RmmPage() {
                         </div>
 
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
-                          <span>
-                            <strong>{d.company}</strong> {d.assignedToName ? `• ${d.assignedToName}` : ''}
+                          <span className="flex items-center gap-1.5 flex-wrap">
+                            <strong>{d.company}</strong>
+                            {d.ownerRole && (
+                              <span
+                                className={cn(
+                                  'px-1.5 py-0.5 rounded font-bold text-[9px]',
+                                  d.ownerRole === 'HOD'
+                                    ? 'bg-purple-100 text-purple-800'
+                                    : 'bg-blue-100 text-blue-800',
+                                )}
+                              >
+                                {d.ownerRole}
+                              </span>
+                            )}
+                            {d.assignedToName ? `• ${d.assignedToName}` : d.department ? `• ${d.department}` : ''}
+                            {typeof d.metrics?.diskFreeGb === 'number'
+                              ? ` • ${d.metrics.diskFreeGb} GB free`
+                              : ''}
                           </span>
                           <span>
                             {d.lastSeenAt ? `Seen ${formatTimeAgo(d.lastSeenAt)}` : 'Never checked in'}
@@ -749,10 +1003,19 @@ export function RmmPage() {
                           <Button
                             size="sm"
                             variant="outline"
+                            onClick={() => handleInvestigateDevice(d, true)}
+                            isLoading={investigatingId === d.id}
+                            className="text-[11px] h-7 px-2 border-blue-200 text-blue-700"
+                          >
+                            <Search className="w-3 h-3 mr-1" /> Investigate
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
                             onClick={() => openDeviceModal(d)}
                             className="text-[11px] h-7 px-2"
                           >
-                            <Terminal className="w-3 h-3 mr-1" /> Remote / Details
+                            <Sparkles className="w-3 h-3 mr-1 text-[#F26522]" /> Cleanup / Details
                           </Button>
                         </div>
                       </div>
@@ -810,9 +1073,24 @@ export function RmmPage() {
                               </div>
                             </td>
                             <td className="py-3 px-3">
-                              <p className="font-semibold text-slate-800">{d.company || 'SCI'}</p>
-                              <p className="text-[10px] text-slate-500 truncate max-w-[140px]">
-                                {d.assignedToName || d.loggedInUser || d.department || '—'}
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <p className="font-semibold text-slate-800">{d.company || 'SCI'}</p>
+                                {d.ownerRole && (
+                                  <span
+                                    className={cn(
+                                      'px-1.5 py-0.5 rounded font-bold text-[9px]',
+                                      d.ownerRole === 'HOD'
+                                        ? 'bg-purple-100 text-purple-800'
+                                        : 'bg-blue-100 text-blue-800',
+                                    )}
+                                  >
+                                    {d.ownerRole}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[10px] text-slate-500 truncate max-w-[160px]">
+                                {d.assignedToName || d.loggedInUser || '—'}
+                                {d.department ? ` • ${d.department}` : ''}
                               </p>
                             </td>
                             <td className="py-3 px-3">
@@ -827,6 +1105,11 @@ export function RmmPage() {
                                 <MetricBar label="RAM" value={d.metrics?.ramUsedPercent} />
                                 <MetricBar label="Disk" value={d.metrics?.diskUsedPercent} />
                               </div>
+                              {typeof d.metrics?.diskFreeGb === 'number' && (
+                                <p className="text-[10px] text-slate-500 mt-1">
+                                  Free space: <strong>{d.metrics.diskFreeGb} GB</strong>
+                                </p>
+                              )}
                             </td>
                             <td className="py-3 px-3 text-[11px] text-slate-500 whitespace-nowrap">
                               {d.lastSeenAt ? formatTimeAgo(d.lastSeenAt) : 'Never'}
@@ -947,6 +1230,39 @@ export function RmmPage() {
                   </div>
 
                   <div className="flex items-center gap-2 flex-wrap shrink-0">
+                    {a.status !== 'RESOLVED' && (() => {
+                      const targetDev = devices.find((dev) => dev.id === a.deviceId);
+                      if (!targetDev) return null;
+                      return (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => handleInvestigateDevice(targetDev, true)}
+                            isLoading={investigatingId === targetDev.id}
+                            className="text-xs border-blue-200 text-blue-700 hover:bg-blue-50"
+                          >
+                            <Search className="w-3.5 h-3.5 mr-1" /> Investigate
+                          </Button>
+                          {a.metricKey === 'HIGH_DISK' && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() =>
+                                openDeviceModal(targetDev, {
+                                  alertId: a.id,
+                                  reason: `Authorized disk remediation for ${a.displayName || a.hostname} (${a.message})`,
+                                })
+                              }
+                              className="text-xs border-orange-300 text-[#d95314] hover:bg-orange-50"
+                            >
+                              <Sparkles className="w-3.5 h-3.5 mr-1" /> Authorized Cleanup
+                            </Button>
+                          )}
+                        </>
+                      );
+                    })()}
+
                     {a.linkedTicketId ? (
                       <Button
                         size="sm"
@@ -1006,6 +1322,127 @@ export function RmmPage() {
       {/* TAB 3: AGENT & SPICEWORKS LAN SCANNER DEPLOYMENT */}
       {activeTab === 'deploy' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          {/* Card 0: One-Click Silent Fleet Installer for Employee & HOD Laptops/PCs */}
+          <Card className="lg:col-span-2 shadow-sm border-orange-200 bg-gradient-to-br from-orange-50/70 via-white to-slate-50">
+            <CardHeader className="py-3.5 border-b border-orange-200/70 bg-orange-50/90 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <CardTitle className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-2">
+                  <UserCheck className="w-4 h-4 text-[#F26522]" />
+                  <span>Employee &amp; HOD Persistent Agent Rollout (100+ Laptops / PCs)</span>
+                </CardTitle>
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  Installs a background Scheduled Task (`SCI-RMM-Agent`) at <code>C:\ProgramData\SCI-RMM</code> running every 60 seconds, auto-matching IT Assets, Employee/HOD users, and per-drive disk space.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                {fleetDownloadUrl && (
+                  <a
+                    href={fleetDownloadUrl}
+                    download="install-sci-rmm-agent.ps1"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F26522] hover:bg-[#d95314] text-white text-xs font-semibold shadow-xs"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Download .ps1 Installer
+                  </a>
+                )}
+                {scripts?.uninstallPs1 && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => handleCopy('uninstall', scripts.uninstallPs1)}
+                    className="text-xs"
+                  >
+                    {copiedScriptKey === 'uninstall' ? (
+                      <><Check className="w-3.5 h-3.5 mr-1 text-emerald-600" /> Copied Uninstall</>
+                    ) : (
+                      <><Copy className="w-3.5 h-3.5 mr-1" /> Copy Uninstall Script</>
+                    )}
+                  </Button>
+                )}
+              </div>
+            </CardHeader>
+            <CardContent className="p-4 space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Default Company Tag
+                  </label>
+                  <select
+                    value={deployCompany}
+                    onChange={(e) => {
+                      setDeployCompany(e.target.value);
+                      setDeployDepartment('');
+                    }}
+                    className="w-full border border-slate-300 rounded-lg px-2.5 py-2 bg-white"
+                  >
+                    {COMPANY_DEPARTMENT_DATA.map((c) => (
+                      <option key={c.id} value={c.name}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Default Department (Optional)
+                  </label>
+                  <select
+                    value={deployDepartment}
+                    onChange={(e) => setDeployDepartment(e.target.value)}
+                    className="w-full border border-slate-300 rounded-lg px-2.5 py-2 bg-white"
+                  >
+                    <option value="">Auto / None</option>
+                    {selectedCompanyDepts.map((dept) => (
+                      <option key={dept.name} value={dept.name}>
+                        {dept.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Endpoint Owner Role
+                  </label>
+                  <select
+                    value={deployRole}
+                    onChange={(e) => setDeployRole(e.target.value as any)}
+                    className="w-full border border-slate-300 rounded-lg px-2.5 py-2 bg-white"
+                  >
+                    <option value="EMPLOYEE">EMPLOYEE Laptop / PC</option>
+                    <option value="HOD">HOD Laptop / PC</option>
+                    <option value="">Auto-detect from Staff Directory</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-950 text-slate-100 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[11px] font-bold text-orange-300">
+                    1-Line Silent PowerShell / GPO / Intune Deploy Command (Run as Administrator)
+                  </span>
+                  {fleetOneLineCmd && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => handleCopy('oneline', fleetOneLineCmd)}
+                      className="h-7 px-2.5 text-[11px] bg-slate-900 border-slate-700 text-white hover:bg-slate-800"
+                    >
+                      {copiedScriptKey === 'oneline' ? (
+                        <><Check className="w-3 h-3 mr-1 text-emerald-400" /> Copied Command</>
+                      ) : (
+                        <><Copy className="w-3 h-3 mr-1" /> Copy 1-Line Command</>
+                      )}
+                    </Button>
+                  )}
+                </div>
+                <pre className="text-[11px] font-mono text-emerald-300 overflow-x-auto whitespace-pre-wrap break-all">
+                  {fleetOneLineCmd || 'Loading silent rollout command...'}
+                </pre>
+              </div>
+            </CardContent>
+          </Card>
+
           <Card className="shadow-sm border-slate-200">
             <CardHeader className="py-3.5 border-b border-slate-100 bg-slate-50/70 flex flex-row items-center justify-between gap-2">
               <CardTitle className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-2">
@@ -1423,13 +1860,139 @@ export function RmmPage() {
                 <div><span className="text-[10px] text-slate-400 block">Serial</span><strong className="font-mono">{selectedDevice.serialNumber || '—'}</strong></div>
                 <div><span className="text-[10px] text-slate-400 block">Processor</span><strong className="truncate block">{selectedDevice.processor || '—'}</strong></div>
                 <div><span className="text-[10px] text-slate-400 block">RAM / Disk</span><strong>{selectedDevice.ramTotalGb ? `${selectedDevice.ramTotalGb} GB` : '—'} / {selectedDevice.diskTotalGb ? `${selectedDevice.diskTotalGb} GB` : '—'}</strong></div>
-                <div><span className="text-[10px] text-slate-400 block">Logged User</span><strong>{selectedDevice.loggedInUser || selectedDevice.assignedToName || '—'}</strong></div>
+                <div>
+                  <span className="text-[10px] text-slate-400 block">Owner / Logged User</span>
+                  <strong>{selectedDevice.assignedToName || selectedDevice.loggedInUser || '—'}</strong>
+                  {selectedDevice.ownerRole && (
+                    <span className="ml-1.5 px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 text-[9px] font-bold">
+                      {selectedDevice.ownerRole}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div className="grid grid-cols-3 gap-3 p-3 rounded-xl border border-slate-200 bg-white">
                 <MetricBar label="CPU Usage" value={selectedDevice.metrics?.cpuPercent} />
                 <MetricBar label="RAM Usage" value={selectedDevice.metrics?.ramUsedPercent} />
                 <MetricBar label="Disk Usage" value={selectedDevice.metrics?.diskUsedPercent} />
+              </div>
+
+              {/* Per-Drive Disk Space Breakdown */}
+              {Array.isArray(selectedDevice.drives) && selectedDevice.drives.length > 0 && (
+                <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-slate-800 flex items-center gap-1.5">
+                      <HardDrive className="w-4 h-4 text-[#F26522]" />
+                      Per-Drive Storage Telemetry
+                    </span>
+                    <span className="text-[10px] text-slate-500">
+                      Low disk threshold: {settings?.diskAlertThreshold || 85}% used
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {selectedDevice.drives.map((dr: any) => {
+                      const pct = Math.max(0, Math.min(100, Math.round(Number(dr.usedPercent || 0))));
+                      const barColor =
+                        pct >= 90 ? 'bg-rose-500' : pct >= 75 ? 'bg-amber-500' : 'bg-emerald-500';
+                      return (
+                        <div key={dr.drive} className="p-2.5 rounded-lg bg-white border border-slate-200 space-y-1">
+                          <div className="flex items-center justify-between font-semibold text-[11px]">
+                            <span>
+                              {dr.drive} {dr.label ? `(${dr.label})` : ''}
+                            </span>
+                            <span className="font-mono text-slate-700">
+                              {dr.freeGb} GB free / {dr.totalGb} GB ({pct}%)
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                            <div className={cn('h-full rounded-full', barColor)} style={{ width: `${pct}%` }} />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* MSP Remediation Workflow: Step 1 Remote Investigate -> Step 2 Authorized Cleanup */}
+              <div className="p-3.5 rounded-xl border border-orange-200 bg-orange-50/40 space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div>
+                    <span className="font-bold text-slate-900 flex items-center gap-1.5">
+                      <Sparkles className="w-4 h-4 text-[#F26522]" />
+                      MSP Remote Remediation (Investigate &amp; Authorized Cleanup)
+                    </span>
+                    <p className="text-[11px] text-slate-600 mt-0.5">
+                      Step 1 inspects large temp folders, logs &amp; processes read-only. Step 2 performs an audited, authorized disk cleanup.
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    isLoading={investigatingId === selectedDevice.id}
+                    onClick={() => handleInvestigateDevice(selectedDevice, false)}
+                    className="border-blue-300 bg-white text-blue-700 hover:bg-blue-50 text-xs font-semibold"
+                  >
+                    <Search className="w-3.5 h-3.5 mr-1.5" /> 1. Run Remote Investigation
+                  </Button>
+                </div>
+
+                <form onSubmit={handleAuthorizedCleanup} className="space-y-2.5 pt-2 border-t border-orange-200/70">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">
+                        2. Cleanup Profile
+                      </label>
+                      <select
+                        value={cleanupScope}
+                        onChange={(e) => setCleanupScope(e.target.value)}
+                        className="w-full border border-slate-300 rounded-lg px-2.5 py-2 bg-white text-xs"
+                      >
+                        {(scripts?.cleanupTemplates || [
+                          { scope: 'SAFE_SYSTEM_CACHE', title: 'Safe System Temp, Recycle Bin & Old Log Cleanup' },
+                          { scope: 'DEEP_USER_TEMP_AND_CACHE', title: 'System Temp + All User Temp & Browser Cache Cleanup' },
+                          { scope: 'WINDOWS_UPDATE_CACHE', title: 'Safe Temp + Windows Update SoftwareDistribution Cleanup' },
+                        ]).map((tpl: any) => (
+                          <option key={tpl.scope} value={tpl.scope}>
+                            {tpl.title}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">
+                        Authorization Reason *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={cleanupReason}
+                        onChange={(e) => setCleanupReason(e.target.value)}
+                        placeholder="e.g. Clearing temp & update cache for HIGH_DISK alert"
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[10px] text-slate-500">
+                      {isManagerOrAdmin
+                        ? 'Your role (IT Manager / System Admin) authorizes and executes cleanup immediately on next check-in.'
+                        : 'As IT Assistant, submitting queues an approval request to IT Manager / System Admin before execution.'}
+                    </span>
+                    <Button
+                      type="submit"
+                      size="sm"
+                      isLoading={runningCleanup}
+                      className="bg-[#F26522] hover:bg-[#d95314] text-white text-xs font-semibold"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 mr-1.5" />
+                      {isManagerOrAdmin
+                        ? 'Authorize & Execute Cleanup'
+                        : 'Request Manager Authorization'}
+                    </Button>
+                  </div>
+                </form>
               </div>
 
               {/* Remote Command Queue */}
@@ -1483,25 +2046,75 @@ export function RmmPage() {
                     <p className="text-slate-400 text-[11px] italic">No remote commands queued for this device yet.</p>
                   ) : (
                     deviceCommands.map((cmd) => (
-                      <div key={cmd.id} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-bold text-slate-800">{cmd.presetName}</span>
+                      <div key={cmd.id} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-bold text-slate-800">{cmd.presetName}</span>
+                            {cmd.kind && cmd.kind !== 'COMMAND' && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[9px] font-bold">
+                                {cmd.kind}
+                              </span>
+                            )}
+                          </div>
                           <span
                             className={cn(
                               'px-1.5 py-0.5 rounded text-[9px] font-bold',
                               cmd.status === 'COMPLETED'
                                 ? 'bg-emerald-100 text-emerald-800'
-                                : cmd.status === 'FAILED'
+                                : cmd.status === 'FAILED' || cmd.status === 'REJECTED'
                                 ? 'bg-rose-100 text-rose-800'
+                                : cmd.status === 'PENDING_AUTHORIZATION'
+                                ? 'bg-purple-100 text-purple-800'
                                 : 'bg-amber-100 text-amber-800',
                             )}
                           >
                             {cmd.status}
                           </span>
                         </div>
+
+                        {cmd.authorizationReason && (
+                          <p className="text-[10px] text-slate-600">
+                            <strong>Reason:</strong> {cmd.authorizationReason}
+                            {cmd.authorizedByName ? ` • Authorized by ${cmd.authorizedByName}` : ''}
+                          </p>
+                        )}
+
+                        {cmd.cleanupSummary && (
+                          <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-900">
+                            Cleanup Result: Before {cmd.cleanupSummary.beforeFreeGb} GB free → After{' '}
+                            {cmd.cleanupSummary.afterFreeGb} GB free (Reclaimed{' '}
+                            {cmd.cleanupSummary.reclaimedGb >= 0
+                              ? `+${cmd.cleanupSummary.reclaimedGb}`
+                              : cmd.cleanupSummary.reclaimedGb}{' '}
+                            GB)
+                          </div>
+                        )}
+
+                        {cmd.status === 'PENDING_AUTHORIZATION' && isManagerOrAdmin && (
+                          <div className="flex items-center gap-2 pt-1">
+                            <Button
+                              size="sm"
+                              isLoading={authorizingCmdId === cmd.id}
+                              onClick={() => handleAuthorizeCommand(cmd.id)}
+                              className="h-7 px-2.5 text-[11px] bg-emerald-600 hover:bg-emerald-700 text-white"
+                            >
+                              <ShieldCheck className="w-3 h-3 mr-1" /> Authorize &amp; Run
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              isLoading={authorizingCmdId === cmd.id}
+                              onClick={() => handleRejectCommand(cmd.id)}
+                              className="h-7 px-2.5 text-[11px] border-rose-300 text-rose-700"
+                            >
+                              Decline
+                            </Button>
+                          </div>
+                        )}
+
                         <code className="block text-[10px] text-slate-600 font-mono truncate">{cmd.command}</code>
                         {(cmd.stdout || cmd.stderr) && (
-                          <pre className="bg-slate-950 text-slate-100 p-2 rounded-lg text-[10px] font-mono overflow-x-auto max-h-28">
+                          <pre className="bg-slate-950 text-slate-100 p-2 rounded-lg text-[10px] font-mono overflow-x-auto max-h-36 whitespace-pre-wrap">
                             {cmd.stdout || cmd.stderr}
                           </pre>
                         )}

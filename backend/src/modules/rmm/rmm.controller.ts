@@ -7,23 +7,34 @@ import {
   Param,
   Patch,
   Post,
+  Query,
   Req,
+  Res,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { Request } from 'express';
+import { Request, Response } from 'express';
 import { CurrentUser, Public, Roles } from '../../common/decorators';
 import { Role } from '../../common/interfaces/types';
-import { RmmService } from './rmm.service';
+import { CleanupScope, RmmService } from './rmm.service';
 
 @ApiTags('rmm')
 @Controller('rmm')
 export class RmmController {
   constructor(private readonly rmmService: RmmService) {}
 
+  private resolveOrigin(req: Request): string {
+    const proto =
+      (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() ||
+      req.protocol ||
+      'https';
+    const host = req.get('host') || 'localhost:3000';
+    return `${proto}://${host}`;
+  }
+
   @Get('overview')
   @ApiBearerAuth()
   @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT)
-  @ApiOperation({ summary: 'Get RMM dashboard overview, devices, alerts, and recent commands' })
+  @ApiOperation({ summary: 'Get RMM dashboard overview, devices, alerts, and pending cleanup authorizations' })
   getOverview(@CurrentUser() user: any) {
     return this.rmmService.getOverview(user?.role);
   }
@@ -96,6 +107,55 @@ export class RmmController {
     return this.rmmService.queueCommand(id, body, user);
   }
 
+  @Post('devices/:id/investigate')
+  @ApiBearerAuth()
+  @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT)
+  @ApiOperation({ summary: 'Queue a read-only disk & process investigation on the endpoint' })
+  investigateDevice(@Param('id') id: string, @CurrentUser() user: any) {
+    return this.rmmService.queueInvestigation(id, user);
+  }
+
+  @Post('devices/:id/authorized-cleanup')
+  @ApiBearerAuth()
+  @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT)
+  @ApiOperation({
+    summary:
+      'Execute an authorized cleanup (IT Manager/Admin) or submit cleanup authorization request (IT Assistant)',
+  })
+  authorizedCleanup(
+    @Param('id') id: string,
+    @Body()
+    body: {
+      scope?: CleanupScope;
+      reason?: string;
+      alertId?: string;
+      ticketId?: string;
+    },
+    @CurrentUser() user: any,
+  ) {
+    return this.rmmService.requestOrRunAuthorizedCleanup(id, body, user);
+  }
+
+  @Post('commands/:cmdId/authorize')
+  @ApiBearerAuth()
+  @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER)
+  @ApiOperation({ summary: 'Authorize a pending remote cleanup command requested by an IT Assistant' })
+  authorizeCleanup(@Param('cmdId') cmdId: string, @CurrentUser() user: any) {
+    return this.rmmService.authorizeCleanupCommand(cmdId, user);
+  }
+
+  @Post('commands/:cmdId/reject')
+  @ApiBearerAuth()
+  @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER)
+  @ApiOperation({ summary: 'Decline a pending remote cleanup command request' })
+  rejectCleanup(
+    @Param('cmdId') cmdId: string,
+    @Body() body: { reason?: string },
+    @CurrentUser() user: any,
+  ) {
+    return this.rmmService.rejectCleanupCommand(cmdId, user, body?.reason);
+  }
+
   @Post('devices/:id/sync-asset')
   @ApiBearerAuth()
   @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER)
@@ -163,23 +223,38 @@ export class RmmController {
   @Get('agent-script')
   @ApiBearerAuth()
   @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT)
-  @ApiOperation({ summary: 'Generate ready-to-run Windows, LAN Scanner, and Linux/macOS RMM scripts' })
+  @ApiOperation({ summary: 'Generate persistent installer, one-line GPO deploy, LAN Scanner, and Linux/macOS scripts' })
   getAgentScripts(@Req() req: Request) {
-    const proto =
-      (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() ||
-      req.protocol ||
-      'https';
-    const host = req.get('host') || 'localhost:3000';
-    return this.rmmService.getAgentScripts(`${proto}://${host}`);
+    return this.rmmService.getAgentScripts(this.resolveOrigin(req));
+  }
+
+  @Public()
+  @Get('agent/download/install-agent.ps1')
+  @ApiOperation({ summary: 'Download persistent Windows RMM silent installer script (requires ?key=...)' })
+  async downloadWindowsInstaller(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Query('key') key?: string,
+    @Headers('x-rmm-key') headerKey?: string,
+    @Query('company') company?: string,
+    @Query('department') department?: string,
+    @Query('ownerRole') ownerRole?: string,
+  ) {
+    await this.rmmService.validateAgentKey(key || headerKey);
+    const script = await this.rmmService.buildWindowsInstallerScript(this.resolveOrigin(req), {
+      company,
+      department,
+      ownerRole,
+    });
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="Install-SCI-RMM-Agent.ps1"');
+    return res.send(script);
   }
 
   @Public()
   @Post('agent/checkin')
   @ApiOperation({ summary: 'Public endpoint for installed RMM agents to push telemetry & pull commands' })
-  async agentCheckin(
-    @Headers('x-rmm-key') key: string,
-    @Body() body: any,
-  ) {
+  async agentCheckin(@Headers('x-rmm-key') key: string, @Body() body: any) {
     await this.rmmService.validateAgentKey(key);
     return this.rmmService.handleAgentCheckin(body);
   }
@@ -187,10 +262,7 @@ export class RmmController {
   @Public()
   @Post('agent/network-scan')
   @ApiOperation({ summary: 'Public endpoint for LAN scanner collector to push subnet discovery results' })
-  async networkScan(
-    @Headers('x-rmm-key') key: string,
-    @Body() body: any,
-  ) {
+  async networkScan(@Headers('x-rmm-key') key: string, @Body() body: any) {
     await this.rmmService.validateAgentKey(key);
     return this.rmmService.handleNetworkScan(body);
   }

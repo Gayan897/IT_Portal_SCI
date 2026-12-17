@@ -82,7 +82,11 @@ export function AppLayout() {
       n.referenceType === 'hr-onboarding'
     ) {
       openTab({ id: 'hr-onboarding', type: 'hr-onboarding', label: 'HR Onboarding' });
-    } else if (n.type === 'RMM_ALERT' || n.referenceType === 'rmm') {
+    } else if (
+      n.type === 'RMM_ALERT' ||
+      n.type === 'RMM_CLEANUP_APPROVAL' ||
+      n.referenceType === 'rmm'
+    ) {
       openTab({ id: 'rmm-monitor', type: 'rmm', label: 'RMM & Network Monitor' });
     } else if (n.referenceType === 'ticket' && n.referenceId) {
       openTab({
