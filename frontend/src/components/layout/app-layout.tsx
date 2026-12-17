@@ -44,7 +44,7 @@ export function AppLayout() {
   const location = useLocation();
   const navigate = useNavigate();
 
-  // Global real-time WebSocket notification listener
+  // Global real-time WebSocket notification listener + 15s background sync fallback
   useEffect(() => {
     if (!user?.id) return;
     fetchNotifications();
@@ -55,9 +55,15 @@ export function AppLayout() {
     const onRefresh = () => {
       fetchNotifications();
     };
+    const pollTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchNotifications();
+      }
+    }, 15_000);
     s.on('notification', onNotif);
     window.addEventListener('sci:notifications-updated', onRefresh);
     return () => {
+      clearInterval(pollTimer);
       s.off('notification', onNotif);
       window.removeEventListener('sci:notifications-updated', onRefresh);
     };

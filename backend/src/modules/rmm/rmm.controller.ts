@@ -164,6 +164,38 @@ export class RmmController {
     return this.rmmService.syncDeviceToAsset(id);
   }
 
+  @Post('devices/:id/clear-errors')
+  @ApiBearerAuth()
+  @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT)
+  @ApiOperation({ summary: 'Clear active defect/error flags on a device and resolve related error alerts' })
+  clearDeviceErrors(@Param('id') id: string, @CurrentUser() user: any) {
+    return this.rmmService.clearDeviceErrors(id, user);
+  }
+
+  @Post('report-error')
+  @ApiBearerAuth()
+  @Roles(
+    Role.EMPLOYEE,
+    Role.HOD,
+    Role.IT_ASSISTANT,
+    Role.IT_MANAGER,
+    Role.SYSTEM_ADMIN,
+  )
+  @ApiOperation({ summary: 'Report an endpoint hardware defect or user error immediately to IT Admin notifications' })
+  reportError(
+    @Body()
+    body: {
+      title?: string;
+      message?: string;
+      category?: string;
+      severity?: 'CRITICAL' | 'WARNING';
+      hostname?: string;
+    },
+    @CurrentUser() user: any,
+  ) {
+    return this.rmmService.reportUserDeviceError(body, user);
+  }
+
   @Get('alerts')
   @ApiBearerAuth()
   @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT)

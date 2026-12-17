@@ -607,6 +607,22 @@ export function RmmPage() {
     }
   };
 
+  const handleClearDeviceErrors = async (deviceId: string) => {
+    try {
+      await api.post(`/rmm/devices/${deviceId}/clear-errors`);
+      await fetchOverview(true);
+      setBanner({
+        type: 'ok',
+        text: 'Cleared active device defect/error flags and resolved error alerts.',
+      });
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Failed to clear device errors.',
+      });
+    }
+  };
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settingsDraft) return;
@@ -1152,6 +1168,11 @@ export function RmmPage() {
                                 {d.softwareCount || d.softwareInventory.length} Apps
                               </span>
                             )}
+                            {((d.activeCriticalErrorCount || 0) + (d.activeWarningErrorCount || 0)) > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-bold border border-rose-200">
+                                {(d.activeCriticalErrorCount || 0) + (d.activeWarningErrorCount || 0)} Errors
+                              </span>
+                            )}
                           </span>
                           <span>
                             {d.lastSeenAt ? `Seen ${formatTimeAgo(d.lastSeenAt)}` : 'Never checked in'}
@@ -1277,6 +1298,11 @@ export function RmmPage() {
                                 {(d.softwareCount > 0 || (Array.isArray(d.softwareInventory) && d.softwareInventory.length > 0)) && (
                                   <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[9px] font-bold">
                                     {d.softwareCount || d.softwareInventory.length} Apps
+                                  </span>
+                                )}
+                                {((d.activeCriticalErrorCount || 0) + (d.activeWarningErrorCount || 0)) > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200 text-[9px] font-bold">
+                                    {(d.activeCriticalErrorCount || 0) + (d.activeWarningErrorCount || 0)} Defects/Errors
                                   </span>
                                 )}
                               </div>
@@ -2070,6 +2096,9 @@ export function RmmPage() {
                     }
                     className="w-full border border-slate-300 rounded-lg px-3 py-2"
                   />
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    Agent heartbeats every 1 min. Default 3 min triggers Offline alert &amp; Admin notification.
+                  </p>
                 </div>
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
@@ -2367,6 +2396,57 @@ export function RmmPage() {
                 <MetricBar label="RAM Usage" value={selectedDevice.metrics?.ramUsedPercent} />
                 <MetricBar label="Disk Usage" value={selectedDevice.metrics?.diskUsedPercent} />
               </div>
+
+              {/* Hardware Defects & Windows System / User Errors */}
+              {Array.isArray(selectedDevice.recentErrors) &&
+                selectedDevice.recentErrors.length > 0 && (
+                  <div className="p-3.5 rounded-xl border border-rose-200 bg-rose-50/50 space-y-2">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <span className="font-bold text-rose-900 flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-rose-600" />
+                        Detected Defects &amp; Device Errors ({selectedDevice.recentErrors.length})
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleClearDeviceErrors(selectedDevice.id)}
+                        className="h-7 px-2.5 text-[11px] bg-white border-rose-200 text-rose-700 hover:bg-rose-100"
+                      >
+                        <CheckCircle2 className="w-3 h-3 mr-1" /> Mark Fixed / Clear Flags
+                      </Button>
+                    </div>
+                    <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                      {selectedDevice.recentErrors.map((err: any, idx: number) => (
+                        <div
+                          key={err.id || idx}
+                          className="p-2.5 rounded-lg bg-white border border-rose-200/80 text-[11px] space-y-0.5"
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span
+                                className={cn(
+                                  'px-1.5 py-0.5 rounded text-[9px] font-bold',
+                                  err.severity === 'CRITICAL'
+                                    ? 'bg-rose-100 text-rose-800'
+                                    : 'bg-amber-100 text-amber-900',
+                                )}
+                              >
+                                {err.severity || 'WARNING'}
+                              </span>
+                              <span className="font-bold text-slate-900">{err.code}</span>
+                              <span className="text-[10px] text-slate-500">{err.source}</span>
+                            </div>
+                            <span className="text-[10px] text-slate-400">
+                              {err.occurredAt ? formatTimeAgo(err.occurredAt) : ''}
+                            </span>
+                          </div>
+                          <p className="text-slate-700">{err.message}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
               {/* Per-Drive Disk Space Breakdown */}
               {Array.isArray(selectedDevice.drives) && selectedDevice.drives.length > 0 && (

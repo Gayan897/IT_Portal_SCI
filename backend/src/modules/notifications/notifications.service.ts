@@ -54,18 +54,19 @@ export class NotificationsService {
     excludeUserId?: string,
   ) {
     try {
-      const snap = await this.firebaseService
-        .collection('users')
-        .where('isActive', '==', true)
-        .get();
+      const normalizedRoles = new Set(
+        roles.map((r) => String(r || '').trim().toUpperCase()),
+      );
+      const snap = await this.firebaseService.collection('users').get();
 
       const targetIds = snap.docs
         .map((d) => ({ id: d.id, ...(d.data() as any) }))
-        .filter(
-          (u) =>
-            roles.includes(u.role) &&
-            (!excludeUserId || u.id !== excludeUserId),
-        )
+        .filter((u) => {
+          if (u.isActive === false) return false;
+          if (excludeUserId && u.id === excludeUserId) return false;
+          const uRole = String(u.role || '').trim().toUpperCase();
+          return normalizedRoles.has(uRole);
+        })
         .map((u) => u.id);
 
       return Promise.all(

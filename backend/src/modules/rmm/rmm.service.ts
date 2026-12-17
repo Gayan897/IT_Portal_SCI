@@ -187,7 +187,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       void this.runScheduledChecks().catch((err) => {
         this.logger.warn(`RMM scheduled check skipped: ${err?.message || err}`);
       });
-    }, 120_000);
+    }, 30_000);
   }
 
   onModuleDestroy() {
@@ -202,7 +202,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       enrollmentKey:
         process.env.RMM_AGENT_KEY ||
         `sci-rmm-${crypto.randomBytes(12).toString('hex')}`,
-      offlineThresholdMinutes: 15,
+      offlineThresholdMinutes: 3,
       cpuAlertThreshold: 90,
       ramAlertThreshold: 90,
       diskAlertThreshold: 90,
@@ -356,15 +356,27 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       const freeLabel = m.diskFreeGb !== undefined && m.diskFreeGb !== null ? ` (${m.diskFreeGb} GB free)` : '';
       return { status: 'CRITICAL', reason: `Low disk space — ${disk}% used${freeLabel}` };
     }
+    if (Number(device.activeCriticalErrorCount || 0) > 0) {
+      return {
+        status: 'CRITICAL',
+        reason: device.lastErrorMessage || 'Critical hardware / OS defect detected',
+      };
+    }
     if (cpu >= settings.cpuAlertThreshold || ram >= settings.ramAlertThreshold) {
       return {
         status: 'WARNING',
         reason: `High utilization (CPU ${cpu}%, RAM ${ram}%)`,
       };
     }
+    if (Number(device.activeWarningErrorCount || 0) > 0) {
+      return {
+        status: 'WARNING',
+        reason: device.lastErrorMessage || 'Device / application error reported',
+      };
+    }
 
     if (device.lastSeenAt || device.lastProbedAt) {
-      return { status: 'ONLINE' };
+      return { status: 'ONLINE', reason: 'Healthy' };
     }
     return { status: device.status || 'UNKNOWN' };
   }
@@ -375,15 +387,39 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       this.getSettings(),
     ]);
 
+    const newlyOffline: Array<{ raw: any; reason: string }> = [];
     const devices = snap.docs.map((d) => {
       const raw = { id: d.id, ...(d.data() as any) };
       const computed = this.computeHeartbeatStatus(raw, settings);
+      if (computed.status === 'OFFLINE' && raw.status !== 'OFFLINE' && raw.lastSeenAt) {
+        newlyOffline.push({
+          raw: { ...raw, status: 'OFFLINE', statusReason: computed.reason || '' },
+          reason: computed.reason || 'Agent heartbeat timed out',
+        });
+      }
       return {
         ...raw,
         status: computed.status,
         statusReason: computed.reason || raw.statusReason || '',
       };
     });
+
+    if (newlyOffline.length > 0) {
+      void Promise.all(
+        newlyOffline.map(async ({ raw, reason }) => {
+          await this.firebaseService
+            .doc(this.DEVICES_COL, raw.id)
+            .set({ status: 'OFFLINE', statusReason: reason }, { merge: true })
+            .catch(() => {});
+          await this.ensureAlert(
+            raw,
+            'OFFLINE',
+            'CRITICAL',
+            `${raw.displayName || raw.hostname} went offline (${reason})`,
+          ).catch(() => {});
+        }),
+      );
+    }
 
     const weight: Record<string, number> = {
       CRITICAL: 4,
@@ -880,6 +916,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     const snap = await ref.get();
     if (!snap.exists) throw new NotFoundException('Alert not found');
 
+    const alertData: any = snap.data();
     const now = new Date().toISOString();
     await ref.set(
       {
@@ -890,8 +927,185 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       },
       { merge: true },
     );
+
+    // If this was a device defect/error alert, clear active error count if no error alerts remain open
+    if (alertData?.deviceId) {
+      const remaining = await this.firebaseService
+        .collection(this.ALERTS_COL)
+        .where('deviceId', '==', alertData.deviceId)
+        .get();
+      const nonThresholdOpen = remaining.docs.filter((d) => {
+        const x: any = d.data();
+        return (
+          x.status !== 'RESOLVED' &&
+          !['OFFLINE', 'PROBE_DOWN', 'HIGH_DISK', 'HIGH_CPU', 'HIGH_RAM'].includes(x.metricKey)
+        );
+      });
+      if (nonThresholdOpen.length === 0) {
+        await this.firebaseService
+          .doc(this.DEVICES_COL, alertData.deviceId)
+          .set(
+            {
+              activeCriticalErrorCount: 0,
+              activeWarningErrorCount: 0,
+              lastErrorMessage: '',
+              updatedAt: now,
+            },
+            { merge: true },
+          )
+          .catch(() => {});
+      }
+    }
+
     const updated = await ref.get();
     return { id: updated.id, ...(updated.data() as any) };
+  }
+
+  async clearDeviceErrors(deviceId: string, user: any) {
+    const devRef = this.firebaseService.doc(this.DEVICES_COL, deviceId);
+    const snap = await devRef.get();
+    if (!snap.exists) throw new NotFoundException('Monitored device not found');
+
+    const now = new Date().toISOString();
+    await devRef.set(
+      {
+        activeCriticalErrorCount: 0,
+        activeWarningErrorCount: 0,
+        lastErrorMessage: '',
+        updatedAt: now,
+      },
+      { merge: true },
+    );
+
+    const alertSnap = await this.firebaseService
+      .collection(this.ALERTS_COL)
+      .where('deviceId', '==', deviceId)
+      .get();
+
+    const actor = user?.displayName || user?.email || 'IT Admin';
+    await Promise.all(
+      alertSnap.docs
+        .filter((d) => {
+          const x: any = d.data();
+          return (
+            x.status !== 'RESOLVED' &&
+            !['OFFLINE', 'PROBE_DOWN', 'HIGH_DISK', 'HIGH_CPU', 'HIGH_RAM'].includes(x.metricKey)
+          );
+        })
+        .map((d) =>
+          d.ref.set(
+            {
+              status: 'RESOLVED',
+              resolvedByName: actor,
+              resolvedAt: now,
+              updatedAt: now,
+            },
+            { merge: true },
+          ),
+        ),
+    );
+
+    const updated = await devRef.get();
+    return { id: updated.id, ...(updated.data() as any) };
+  }
+
+  async reportUserDeviceError(
+    body: {
+      title?: string;
+      message?: string;
+      category?: string;
+      severity?: 'CRITICAL' | 'WARNING';
+      hostname?: string;
+    },
+    user: any,
+  ) {
+    const message = String(body?.message || body?.title || '').trim();
+    if (!message) {
+      throw new BadRequestException('Error description message is required');
+    }
+
+    const now = new Date().toISOString();
+    const actorName =
+      user?.displayName ||
+      `${user?.firstName || ''} ${user?.lastName || ''}`.trim() ||
+      user?.email ||
+      'Portal User';
+    const actorEmail = String(user?.email || '').trim().toLowerCase();
+    const category = String(body?.category || 'USER_DEVICE_ERROR').trim().toUpperCase();
+    const severity =
+      String(body?.severity || '').toUpperCase() === 'CRITICAL' ? 'CRITICAL' : 'WARNING';
+
+    // Find matching RMM device for this Employee / HOD
+    const snap = await this.firebaseService.collection(this.DEVICES_COL).get();
+    const norm = (v?: string) => String(v || '').trim().toLowerCase();
+    let devDoc = snap.docs.find((d) => {
+      const x: any = d.data();
+      if (body?.hostname && norm(x.hostname) === norm(body.hostname)) return true;
+      if (actorEmail && norm(x.assignedToEmail) === actorEmail) return true;
+      if (actorName && norm(x.assignedToName) === norm(actorName)) return true;
+      return false;
+    });
+
+    let device: any;
+    if (devDoc) {
+      device = { id: devDoc.id, ...(devDoc.data() as any) };
+    } else {
+      const id = `rmm-${uuidv4().slice(0, 10)}`;
+      device = {
+        id,
+        hostname: body?.hostname || `${user?.company || 'SCI'}-${actorName.replace(/\s+/g, '-')}`,
+        displayName: body?.hostname || `${actorName}'s Endpoint`,
+        deviceType: 'WORKSTATION',
+        monitorType: 'AGENT',
+        company: user?.company || 'SCI',
+        department: user?.departmentName || user?.department || '',
+        ownerRole: user?.role || '',
+        assignedToName: actorName,
+        assignedToEmail: actorEmail,
+        status: severity,
+        metrics: {},
+        recentErrors: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      await this.firebaseService.doc(this.DEVICES_COL, id).set(device);
+    }
+
+    const errEntry = {
+      id: `rmm-err-${uuidv4().slice(0, 8)}`,
+      code: category,
+      category,
+      severity,
+      source: `Reported by ${actorName} (${user?.role || 'User'})`,
+      message: body?.title ? `${body.title}: ${message}` : message,
+      occurredAt: now,
+    };
+
+    const nextErrors = [errEntry, ...(Array.isArray(device.recentErrors) ? device.recentErrors : [])].slice(0, 30);
+    const critDelta = severity === 'CRITICAL' ? 1 : 0;
+    const warnDelta = severity === 'CRITICAL' ? 0 : 1;
+
+    await this.firebaseService.doc(this.DEVICES_COL, device.id).set(
+      {
+        recentErrors: nextErrors,
+        activeCriticalErrorCount: Number(device.activeCriticalErrorCount || 0) + critDelta,
+        activeWarningErrorCount: Number(device.activeWarningErrorCount || 0) + warnDelta,
+        lastErrorAt: now,
+        lastErrorMessage: `[${category}] ${errEntry.message}`,
+        updatedAt: now,
+      },
+      { merge: true },
+    );
+
+    const uniqueKey = `USR_ERR_${uuidv4().slice(0, 6)}`;
+    const alert = await this.ensureAlert(
+      device,
+      uniqueKey,
+      severity,
+      `[${category}] ${device.displayName} (${actorName} • ${device.company || 'SCI'}): ${errEntry.message}`,
+    );
+
+    return { ok: true, deviceId: device.id, alert, error: errEntry };
   }
 
   async createTicketFromAlert(alertId: string, user: any) {
@@ -1635,6 +1849,41 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
 
     const ownerContext = await this.resolveOwnerAndAssetContext(payload, prev);
 
+    const incomingErrors: any[] = Array.isArray(payload?.deviceErrors)
+      ? payload.deviceErrors
+          .filter((er: any) => er && (er.message || er.code))
+          .slice(0, 20)
+          .map((er: any) => ({
+            id: `rmm-err-${uuidv4().slice(0, 8)}`,
+            code: String(er.code || 'SYSTEM_ERROR').trim().toUpperCase(),
+            category: String(er.category || 'SYSTEM').trim().toUpperCase(),
+            severity:
+              String(er.severity || '').toUpperCase() === 'CRITICAL'
+                ? 'CRITICAL'
+                : 'WARNING',
+            source: String(er.source || 'Endpoint Agent').trim(),
+            message: String(er.message || '').trim().slice(0, 500),
+            eventId: er.eventId ? String(er.eventId) : undefined,
+            occurredAt: er.occurredAt || now,
+          }))
+      : [];
+
+    const prevErrors: any[] = Array.isArray(prev.recentErrors) ? prev.recentErrors : [];
+    const existingFingerprints = new Set(
+      prevErrors.map((e: any) => `${e.code}|${String(e.message || '').slice(0, 120)}`),
+    );
+    const freshErrors = incomingErrors.filter(
+      (e) => !existingFingerprints.has(`${e.code}|${String(e.message || '').slice(0, 120)}`),
+    );
+    const mergedErrors = [...freshErrors, ...prevErrors].slice(0, 30);
+
+    const activeCriticalCount =
+      Number(prev.activeCriticalErrorCount || 0) +
+      freshErrors.filter((e) => e.severity === 'CRITICAL').length;
+    const activeWarningCount =
+      Number(prev.activeWarningErrorCount || 0) +
+      freshErrors.filter((e) => e.severity !== 'CRITICAL').length;
+
     const nextDevice: any = {
       ...prev,
       id,
@@ -1687,6 +1936,14 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         ? payload.softwareInventory.filter((sw: any) => sw && String(sw.name || '').trim())
             .length
         : prev.softwareCount ?? (Array.isArray(prev.softwareInventory) ? prev.softwareInventory.length : 0),
+      recentErrors: mergedErrors,
+      activeCriticalErrorCount: activeCriticalCount,
+      activeWarningErrorCount: activeWarningCount,
+      lastErrorAt: freshErrors.length > 0 ? now : prev.lastErrorAt || null,
+      lastErrorMessage:
+        freshErrors.length > 0
+          ? `[${freshErrors[0].code}] ${freshErrors[0].message}`
+          : prev.lastErrorMessage || '',
       agentVersion: String(payload?.agentVersion || prev.agentVersion || '1.1.0'),
       metrics,
       lastSeenAt: now,
@@ -1746,6 +2003,24 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       await this.resolveDeviceAlerts(id, ['HIGH_RAM']);
     }
 
+    // Trigger immediate Admin alerts & notifications for any detected hardware defect or OS/app error
+    for (const errItem of freshErrors.slice(0, 5)) {
+      const msgHash = crypto
+        .createHash('md5')
+        .update(`${errItem.code}|${errItem.message}`)
+        .digest('hex')
+        .slice(0, 6);
+      const metricKey = `${errItem.code}_${msgHash}`;
+      const sev = errItem.severity === 'CRITICAL' ? 'CRITICAL' : 'WARNING';
+      const userTag = nextDevice.assignedToName || nextDevice.loggedInUser || 'Unassigned User';
+      await this.ensureAlert(
+        nextDevice,
+        metricKey,
+        sev,
+        `[${errItem.category}: ${errItem.source}] ${nextDevice.displayName} (${userTag}) — ${errItem.message}`,
+      );
+    }
+
     // Record results of any previously dispatched remote commands
     if (Array.isArray(payload?.commandResults)) {
       for (const res of payload.commandResults) {
@@ -1779,6 +2054,15 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
             { merge: true },
           )
           .catch(() => {});
+
+        if (exitCode !== 0 || stderr.trim()) {
+          await this.ensureAlert(
+            nextDevice,
+            `CMD_ERR_${String(res.commandId).slice(-6)}`,
+            'WARNING',
+            `Remote command failed on ${nextDevice.displayName}: ${stderr.trim() || 'Non-zero exit code'}`,
+          );
+        }
       }
     }
 
@@ -2000,6 +2284,67 @@ $softwareList = @(Get-ItemProperty $regPaths -ErrorAction SilentlyContinue |
   Sort-Object name -Unique |
   Select-Object -First 400)
 
+# Collect hardware defects & recent Windows Critical/Error system or app events (last 2 minutes)
+$deviceErrors = @()
+try {
+  Get-PhysicalDisk -ErrorAction Stop | Where-Object { $_.HealthStatus -ne 'Healthy' -or ($_.OperationalStatus -notin @('OK', 'Healthy')) } | ForEach-Object {
+    $deviceErrors += [PSCustomObject]@{
+      code       = 'DISK_HEALTH_DEFECT'
+      category   = 'HARDWARE'
+      severity   = 'CRITICAL'
+      source     = 'PhysicalDisk/SMART'
+      message    = "Drive '$($_.FriendlyName)' health=$($_.HealthStatus), status=$($_.OperationalStatus)"
+      occurredAt = (Get-Date).ToUniversalTime().ToString('o')
+    }
+  }
+} catch {}
+
+try {
+  Get-CimInstance Win32_PnPEntity -Filter "ConfigManagerErrorCode <> 0 AND ConfigManagerErrorCode <> 22" -ErrorAction SilentlyContinue | Select-Object -First 3 | ForEach-Object {
+    $deviceErrors += [PSCustomObject]@{
+      code       = 'HARDWARE_DRIVER_ERROR'
+      category   = 'HARDWARE'
+      severity   = 'WARNING'
+      source     = 'Device Manager'
+      message    = "Device '$($_.Name)' error code $($_.ConfigManagerErrorCode)"
+      occurredAt = (Get-Date).ToUniversalTime().ToString('o')
+    }
+  }
+} catch {}
+
+if ($batt -and $batt.Status -and $batt.Status -ne 'OK') {
+  $deviceErrors += [PSCustomObject]@{
+    code       = 'BATTERY_DEFECT'
+    category   = 'HARDWARE'
+    severity   = 'WARNING'
+    source     = 'Battery'
+    message    = "Battery health status is '$($batt.Status)'"
+    occurredAt = (Get-Date).ToUniversalTime().ToString('o')
+  }
+}
+
+try {
+  $sinceTime = (Get-Date).AddMinutes(-2)
+  $winEvents = Get-WinEvent -FilterHashtable @{ LogName = 'System','Application'; Level = 1,2; StartTime = $sinceTime } -MaxEvents 12 -ErrorAction SilentlyContinue |
+    Where-Object { $_.Id -ne 10016 } |
+    Select-Object -First 6
+  foreach ($ev in $winEvents) {
+    $critIds = @(41, 1001, 6008, 7, 11, 51, 55, 153, 7031, 7034, 1000, 1002)
+    $sev = if ($ev.Level -eq 1 -or ($critIds -contains $ev.Id)) { 'CRITICAL' } else { 'WARNING' }
+    $msgText = ("$($ev.Message)" -replace '\s+', ' ').Trim()
+    if ($msgText.Length -gt 240) { $msgText = $msgText.Substring(0, 240) + '...' }
+    $deviceErrors += [PSCustomObject]@{
+      code       = "WIN_EVENT_$($ev.Id)"
+      category   = if ($ev.LogName -eq 'Application') { 'APPLICATION' } else { 'SYSTEM' }
+      severity   = $sev
+      source     = "$($ev.LogName)/$($ev.ProviderName)"
+      eventId    = "$($ev.Id)"
+      message    = "Event $($ev.Id): $msgText"
+      occurredAt = $ev.TimeCreated.ToUniversalTime().ToString('o')
+    }
+  }
+} catch {}
+
 $body = @{
   hostname          = $env:COMPUTERNAME
   deviceType        = if ($cs.PCSystemType -eq 2 -or $batt) { "LAPTOP" } elseif ($os.ProductType -ne 1) { "SERVER" } else { "WORKSTATION" }
@@ -2023,11 +2368,12 @@ $body = @{
   drives            = $drives
   physicalDisks     = $physicalDisks
   softwareInventory = $softwareList
+  deviceErrors      = $deviceErrors
   cpuPercent        = $cpuLoad
   ramUsedPercent    = $ramUsed
   diskUsedPercent   = $diskUsed
   uptimeSeconds     = $uptimeSec
-  agentVersion      = "1.2.2"
+  agentVersion      = "1.3.0"
 } | ConvertTo-Json -Depth 5
 
 $headers = @{ "x-rmm-key" = $AgentKey }

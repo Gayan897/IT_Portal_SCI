@@ -43,13 +43,27 @@ export const useNotificationsStore = create<NotificationsState>((set, get) => ({
   fetchNotifications: async () => {
     try {
       set({ loading: true, error: null });
+      const prevNotifications = get().notifications;
+      const hadInitialLoad = prevNotifications.length > 0;
+      const prevIds = new Set(prevNotifications.map((n) => n.id));
+
       const res = await api.get('/notifications');
       if (Array.isArray(res.data)) {
         const list = res.data as AppNotification[];
-        set({
+        const newlyArrived = hadInitialLoad
+          ? list.find(
+              (n) =>
+                !n.isRead &&
+                !prevIds.has(n.id) &&
+                Date.now() - new Date(n.createdAt || 0).getTime() < 120_000,
+            )
+          : null;
+
+        set((state) => ({
           notifications: list,
           unreadCount: list.filter((n) => !n.isRead).length,
-        });
+          ...(newlyArrived && !state.toast ? { toast: newlyArrived } : {}),
+        }));
       }
     } catch (err: any) {
       set({ error: err?.response?.data?.message || 'Failed to load notifications' });
