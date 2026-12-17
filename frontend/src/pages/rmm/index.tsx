@@ -231,9 +231,9 @@ export function RmmPage() {
   const [settingsDraft, setSettingsDraft] = useState<any>(null);
   const [savingSettings, setSavingSettings] = useState(false);
 
-  const fetchOverview = async () => {
+  const fetchOverview = async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const res = await api.get('/rmm/overview');
       const data = res.data || {};
       setSummary(data.summary || {});
@@ -248,15 +248,17 @@ export function RmmPage() {
       );
       if (data.settings) {
         setSettings(data.settings);
-        setSettingsDraft(data.settings);
+        setSettingsDraft((prev: any) => (silent && prev ? prev : data.settings));
       }
     } catch (err: any) {
-      setBanner({
-        type: 'err',
-        text: err?.response?.data?.message || 'Failed to load RMM console data.',
-      });
+      if (!silent) {
+        setBanner({
+          type: 'err',
+          text: err?.response?.data?.message || 'Failed to load RMM console data.',
+        });
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -273,14 +275,19 @@ export function RmmPage() {
     fetchOverview();
     fetchScripts();
 
+    const pollTimer = setInterval(() => {
+      void fetchOverview(true);
+    }, 30_000);
+
     const s = getSocket();
     const onNotif = (payload: any) => {
       if (payload?.type === 'RMM_ALERT' || payload?.type === 'RMM_CLEANUP_APPROVAL') {
-        fetchOverview();
+        void fetchOverview(true);
       }
     };
     s.on('notification', onNotif);
     return () => {
+      clearInterval(pollTimer);
       s.off('notification', onNotif);
     };
   }, []);

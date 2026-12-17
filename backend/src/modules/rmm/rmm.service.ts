@@ -202,7 +202,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       enrollmentKey:
         process.env.RMM_AGENT_KEY ||
         `sci-rmm-${crypto.randomBytes(12).toString('hex')}`,
-      offlineThresholdMinutes: 5,
+      offlineThresholdMinutes: 15,
       cpuAlertThreshold: 90,
       ramAlertThreshold: 90,
       diskAlertThreshold: 90,
@@ -332,14 +332,17 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     ) {
       if (device.lastProbeStatus === 'DOWN') {
         return {
-          status: 'CRITICAL',
+          status: device.monitorType === 'LAN_PING' ? 'OFFLINE' : 'CRITICAL',
           reason: device.lastProbeError || 'Connectivity probe failed',
         };
       }
-      if (device.monitorType === 'LAN_PING' && lastSeenMs && nowMs - lastSeenMs > thresholdMs * 3) {
+      // LAN_PING hosts stay ONLINE once reported UP unless a scan finds them DOWN
+      // or no LAN scan has checked them for > 24 hours.
+      const lanStaleMs = Math.max(24 * 60 * 60_000, thresholdMs * 12);
+      if (device.monitorType === 'LAN_PING' && lastSeenMs && nowMs - lastSeenMs > lanStaleMs) {
         return {
           status: 'OFFLINE',
-          reason: 'LAN scanner has not reported this host recently',
+          reason: 'No LAN scan update in > 24 hours (re-run LAN Subnet Scanner)',
         };
       }
     }
@@ -674,6 +677,10 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       return { id: refreshed.id, ...(refreshed.data() as any) };
     }
 
+    const host = (device.probeTarget || device.ipAddress || device.hostname || '').trim();
+    const isPrivateLanTarget =
+      /^(https?:\/\/)?(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|localhost)/i.test(host);
+
     const target = device.probeTarget || device.ipAddress || device.hostname;
     const probeResult =
       device.monitorType === 'TCP'
@@ -681,13 +688,16 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         : await this.runHttpProbe(target);
 
     const status: RmmDeviceStatus = probeResult.ok ? 'ONLINE' : 'CRITICAL';
+    const failReason = !probeResult.ok && isPrivateLanTarget
+      ? 'Private LAN IP cannot be reached directly from cloud — install Windows Agent or run LAN Scanner'
+      : probeResult.error || 'Probe failed';
     const updates = {
       status,
       statusReason: probeResult.ok
         ? `Healthy (${probeResult.latencyMs}ms)`
-        : probeResult.error || 'Probe failed',
+        : failReason,
       lastProbeStatus: probeResult.ok ? 'UP' : 'DOWN',
-      lastProbeError: probeResult.error || null,
+      lastProbeError: probeResult.ok ? null : failReason,
       lastProbedAt: now,
       lastSeenAt: probeResult.ok ? now : device.lastSeenAt || null,
       metrics: {
@@ -1912,7 +1922,8 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     const assignedToName = clean(opts?.assignedToName);
     const assignedToEmail = clean(opts?.assignedToEmail).toLowerCase();
 
-    return `# Steradian Capital Persistent RMM Endpoint Agent v1.2.0 (Employee & HOD Laptops/PCs)
+    return `# Steradian Capital Persistent RMM Endpoint Agent v1.2.2 (Employee & HOD Laptops/PCs)
+$ErrorActionPreference = "Continue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $ServerUrl       = "${serverBase}/api/rmm/agent/checkin"
 $AgentKey        = "${key}"
@@ -2016,11 +2027,12 @@ $body = @{
   ramUsedPercent    = $ramUsed
   diskUsedPercent   = $diskUsed
   uptimeSeconds     = $uptimeSec
-  agentVersion      = "1.2.1"
+  agentVersion      = "1.2.2"
 } | ConvertTo-Json -Depth 5
 
-$headers = @{ "x-rmm-key" = $AgentKey; "Content-Type" = "application/json" }
-$resp = Invoke-RestMethod -Uri $ServerUrl -Method Post -Headers $headers -Body $body
+$headers = @{ "x-rmm-key" = $AgentKey }
+$bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+$resp = Invoke-RestMethod -Uri $ServerUrl -Method Post -Headers $headers -ContentType "application/json; charset=utf-8" -Body $bodyBytes -TimeoutSec 30
 
 # Execute any queued Investigation or Authorized Cleanup commands
 if ($resp.data.pendingCommands) {
@@ -2049,7 +2061,8 @@ if ($resp.data.pendingCommands) {
       diskUsedPercent = if ($postMax) { $postMax.usedPercent } else { $diskUsed }
       commandResults  = $cmdResults
     } | ConvertTo-Json -Depth 5
-    Invoke-RestMethod -Uri $ServerUrl -Method Post -Headers $headers -Body $ackBody | Out-Null
+    $ackBytes = [System.Text.Encoding]::UTF8.GetBytes($ackBody)
+    Invoke-RestMethod -Uri $ServerUrl -Method Post -Headers $headers -ContentType "application/json; charset=utf-8" -Body $ackBytes -TimeoutSec 30 | Out-Null
   }
 }
 Write-Host "SCI RMM Check-in OK ($($env:COMPUTERNAME)) -> Status: $($resp.data.status)"`;
@@ -2069,12 +2082,13 @@ Write-Host "SCI RMM Check-in OK ($($env:COMPUTERNAME)) -> Status: $($resp.data.s
     const base = serverOrigin.replace(/\/+$/, '');
     const agentBody = this.buildWindowsAgentScript(base, settings.enrollmentKey, opts);
 
-    return `# Steradian Capital RMM — Silent Windows Installer (Deploy to Employee & HOD PCs/Laptops)
-# Installs background agent at C:\\ProgramData\\SCI-RMM\\sci-rmm-agent.ps1 & runs every 1 minute silently.
+    return `# Steradian Capital RMM — Silent Windows Installer v1.2.2 (Deploy to Employee & HOD PCs/Laptops)
+# Installs background agent & runs every 1 minute reliably (works both with and without Admin elevation).
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$InstallDir = "C:\\ProgramData\\SCI-RMM"
-$AgentFile  = "$InstallDir\\sci-rmm-agent.ps1"
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$InstallDir = if ($IsAdmin) { "C:\\ProgramData\\SCI-RMM" } else { Join-Path $env:LOCALAPPDATA "SCI-RMM" }
+$AgentFile  = Join-Path $InstallDir "sci-rmm-agent.ps1"
 $TaskName   = "SCI-RMM-Agent"
 
 if (-not (Test-Path $InstallDir)) {
@@ -2085,22 +2099,34 @@ if (-not (Test-Path $InstallDir)) {
 ${agentBody}
 '@ | Set-Content -Path $AgentFile -Encoding UTF8
 
-$Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"$AgentFile\`""
-$TriggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
-$TriggerBoot   = New-ScheduledTaskTrigger -AtStartup
-$Settings      = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+# Clean up any prior broken Scheduled Task definition before registering fresh 1-minute task
+schtasks.exe /Delete /TN $TaskName /F 2>$null | Out-Null
 
-$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$TaskCmd = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"$AgentFile\`""
 if ($IsAdmin) {
-  $Principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-  Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger @($TriggerRepeat, $TriggerBoot) -Principal $Principal -Settings $Settings -Force | Out-Null
+  schtasks.exe /Create /TN $TaskName /TR $TaskCmd /SC MINUTE /MO 1 /RU SYSTEM /RL HIGHEST /F | Out-Null
+  try {
+    $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    $t.Settings.AllowStartIfOnBatteries = $true
+    $t.Settings.DontStopIfGoingOnBatteries = $true
+    $t.Settings.StartWhenAvailable = $true
+    Set-ScheduledTask $t | Out-Null
+  } catch {}
 } else {
-  Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $TriggerRepeat -Settings $Settings -Force | Out-Null
+  schtasks.exe /Create /TN $TaskName /TR $TaskCmd /SC MINUTE /MO 1 /F | Out-Null
+  try {
+    $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    $t.Settings.AllowStartIfOnBatteries = $true
+    $t.Settings.DontStopIfGoingOnBatteries = $true
+    $t.Settings.StartWhenAvailable = $true
+    Set-ScheduledTask $t | Out-Null
+  } catch {}
 }
 
-# Execute immediate first check-in
+# Execute immediate first check-in and start Scheduled Task
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $AgentFile
-Write-Host "SCI RMM Agent installed & running every 1 minute as Scheduled Task '$TaskName'."`;
+try { Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
+Write-Host "SCI RMM Agent installed at '$AgentFile' & checking in every 1 minute as Scheduled Task '$TaskName'."`;
   }
 
   private buildInstallerQueryString(
@@ -2204,6 +2230,7 @@ Write-Host "SCI RMM Agent installed & running every 1 minute as Scheduled Task '
     const uninstallPs1 = `# Uninstall SCI RMM Agent
 Unregister-ScheduledTask -TaskName "SCI-RMM-Agent" -Confirm:$false -ErrorAction SilentlyContinue
 Remove-Item -Path "C:\\ProgramData\\SCI-RMM" -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -Path (Join-Path $env:LOCALAPPDATA "SCI-RMM") -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "SCI RMM Agent removed."`;
 
     const lanScannerPs1 = `# Steradian Capital Spiceworks-Style LAN Subnet Scanner (PowerShell)
@@ -2211,22 +2238,36 @@ $ScanUrl  = "${base}/api/rmm/agent/network-scan"
 $AgentKey = "${key}"
 $Company  = "SCI"
 $Subnet   = "192.168.1"   # Change to your office subnet prefix (e.g. 192.168.10)
-$Range    = 1..50
+$Range    = 1..254
 
+$pinger = New-Object System.Net.NetworkInformation.Ping
 $hosts = @()
 foreach ($i in $Range) {
   $ip = "$Subnet.$i"
-  $ping = Test-Connection -ComputerName $ip -Count 1 -Quiet -ErrorAction SilentlyContinue
-  if ($ping) {
-    $dns = try { ([System.Net.Dns]::GetHostEntry($ip)).HostName } catch { $ip }
-    $hosts += @{ ipAddress = $ip; hostname = $dns; online = $true; deviceType = "NETWORK" }
-  }
+  try {
+    $reply = $pinger.Send($ip, 350)
+    if ($reply.Status -eq 'Success') {
+      $dns = try { ([System.Net.Dns]::GetHostEntry($ip)).HostName } catch { $ip }
+      $hosts += [PSCustomObject]@{
+        ipAddress  = $ip
+        hostname   = $dns
+        online     = $true
+        latencyMs  = [int]$reply.RoundtripTime
+        deviceType = "NETWORK"
+      }
+    }
+  } catch {}
 }
 
-$payload = @{ company = $Company; scannerHost = $env:COMPUTERNAME; hosts = $hosts } | ConvertTo-Json -Depth 4
-$headers = @{ "x-rmm-key" = $AgentKey; "Content-Type" = "application/json" }
-$resp = Invoke-RestMethod -Uri $ScanUrl -Method Post -Headers $headers -Body $payload
-Write-Host "LAN Scan pushed $($resp.data.processed) active hosts to RMM Console."`;
+if ($hosts.Count -gt 0) {
+  $payload = @{ company = $Company; scannerHost = $env:COMPUTERNAME; hosts = $hosts } | ConvertTo-Json -Depth 4
+  $headers = @{ "x-rmm-key" = $AgentKey }
+  $bytes   = [System.Text.Encoding]::UTF8.GetBytes($payload)
+  $resp    = Invoke-RestMethod -Uri $ScanUrl -Method Post -Headers $headers -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec 30
+  Write-Host "LAN Scan pushed $($resp.data.processed) active hosts to RMM Console."
+} else {
+  Write-Host "No active hosts responded on $Subnet.1-254"
+}`;
 
     const linuxBash = `#!/usr/bin/env bash
 # Steradian Capital RMM Agent (Linux / macOS)
