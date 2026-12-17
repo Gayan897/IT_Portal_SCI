@@ -32,6 +32,7 @@ import { MyAssetsPage } from '../../pages/employee/my-assets-page';
 import { AdminAssetsInventoryPage } from '../../pages/admin/admin-assets-inventory-page';
 import { HrOnboardingPage } from '../../pages/hr/hr-onboarding-page';
 import { UserProfilePage } from '../../pages/profile/index';
+import { RmmPage } from '../../pages/rmm/index';
 
 export function AppLayout() {
   const { tabs, activeTabId, openTab, setActiveTab } = useWorkspaceStore();
@@ -81,6 +82,8 @@ export function AppLayout() {
       n.referenceType === 'hr-onboarding'
     ) {
       openTab({ id: 'hr-onboarding', type: 'hr-onboarding', label: 'HR Onboarding' });
+    } else if (n.type === 'RMM_ALERT' || n.referenceType === 'rmm') {
+      openTab({ id: 'rmm-monitor', type: 'rmm', label: 'RMM & Network Monitor' });
     } else if (n.referenceType === 'ticket' && n.referenceId) {
       openTab({
         id: `ticket-${n.referenceId}`,
@@ -140,6 +143,8 @@ export function AppLayout() {
         openTab({ id: 'admin', type: 'admin', label: 'Settings' });
       } else if (pathname === '/tasks') {
         openTab({ id: 'daily-tasks', type: 'tasks', label: 'Daily Tasks' });
+      } else if (pathname === '/rmm') {
+        openTab({ id: 'rmm-monitor', type: 'rmm', label: 'RMM & Network Monitor' });
       } else if (pathname === '/hr-onboarding') {
         openTab({ id: 'hr-onboarding', type: 'hr-onboarding', label: 'HR Onboarding' });
       } else if (pathname === '/profile') {
@@ -176,6 +181,7 @@ export function AppLayout() {
     else if (activeTab.type === 'reports') targetPath = '/reports';
     else if (activeTab.type === 'admin') targetPath = '/admin';
     else if (activeTab.type === 'tasks') targetPath = '/tasks';
+    else if (activeTab.type === 'rmm') targetPath = '/rmm';
     else if (activeTab.type === 'hr-onboarding') targetPath = '/hr-onboarding';
     else if (activeTab.type === 'profile') targetPath = '/profile';
     else if (activeTab.id === 'problems') targetPath = '/problems';
@@ -323,6 +329,12 @@ export function AppLayout() {
         return <HrOnboardingPage />;
       case 'profile':
         return <UserProfilePage />;
+      case 'rmm':
+        return (
+          <div className="p-3 sm:p-6 w-full max-w-[1920px] mx-auto">
+            <RmmPage />
+          </div>
+        );
       default:
         if (activeTab.id === 'problems') {
           return (

@@ -2,7 +2,7 @@ import { create } from 'zustand';
 
 export interface WorkspaceTab {
   id: string;
-  type: 'ticket-detail' | 'ticket-create' | 'dashboard' | 'overview' | 'knowledge-base' | 'asset-detail' | 'asset-purchase-records' | 'asset-request' | 'incident-detail' | 'admin' | 'settings' | 'reports' | 'tasks' | 'hod-asset-requests' | 'hod-assets' | 'staff-directory' | 'my-assets' | 'it-assets' | 'hr-onboarding' | 'profile';
+  type: 'ticket-detail' | 'ticket-create' | 'dashboard' | 'overview' | 'knowledge-base' | 'asset-detail' | 'asset-purchase-records' | 'asset-request' | 'incident-detail' | 'admin' | 'settings' | 'reports' | 'tasks' | 'hod-asset-requests' | 'hod-assets' | 'staff-directory' | 'my-assets' | 'it-assets' | 'hr-onboarding' | 'profile' | 'rmm';
   label: string;
   icon?: string;
   entityId?: string;

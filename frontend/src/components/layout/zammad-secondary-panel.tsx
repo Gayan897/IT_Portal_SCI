@@ -16,6 +16,7 @@ import {
   UserPlus,
   Bell,
   Trash2,
+  Activity,
 } from 'lucide-react';
 import { cn, formatTimeAgo } from '../../lib/utils';
 import { useWorkspaceStore } from '../../stores/workspace.store';
@@ -123,6 +124,12 @@ export function ZammadSecondaryPanel() {
         id: 'hr-onboarding',
         type: 'hr-onboarding',
         label: 'HR Onboarding',
+      });
+    } else if (n.type === 'RMM_ALERT' || n.referenceType === 'rmm') {
+      openTab({
+        id: 'rmm-monitor',
+        type: 'rmm',
+        label: 'RMM & Network Monitor',
       });
     } else if (n.referenceType === 'ticket' && n.referenceId) {
       openTab({

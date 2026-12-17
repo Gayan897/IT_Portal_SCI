@@ -73,6 +73,7 @@ export function App() {
           <Route path="reports" element={<ReportsPage />} />
           <Route path="admin" element={<AdminPage />} />
           <Route path="tasks" element={<TasksPage />} />
+          <Route path="rmm" element={<AssetsPage />} />
           <Route path="hr-onboarding" element={<AssetsPage />} />
           <Route path="profile" element={<AssetsPage />} />
         </Route>

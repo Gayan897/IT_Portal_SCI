@@ -20,6 +20,7 @@ import {
   FileSpreadsheet,
   Menu,
   Bell,
+  Activity,
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { useWorkspaceStore, WorkspaceTab } from '../../stores/workspace.store';
@@ -59,6 +60,8 @@ const getTabIcon = (type: WorkspaceTab['type']) => {
       return Settings;
     case 'tasks':
       return CheckSquare;
+    case 'rmm':
+      return Activity;
     default:
       return TicketIcon;
   }

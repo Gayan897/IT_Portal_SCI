@@ -1,0 +1,1538 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  AlertCircle,
+  CheckCircle2,
+  Cpu,
+  HardDrive,
+  Laptop,
+  Monitor,
+  Network,
+  Play,
+  Plus,
+  Printer,
+  RefreshCw,
+  Search,
+  Server,
+  Settings,
+  ShieldCheck,
+  Terminal,
+  Ticket as TicketIcon,
+  Trash2,
+  Wifi,
+  WifiOff,
+  X,
+  Copy,
+  Check,
+  Boxes,
+  Globe,
+  Clock,
+} from 'lucide-react';
+import { Card, CardContent, CardHeader, CardTitle } from '../../components/ui/card';
+import { Button } from '../../components/ui/button';
+import { api } from '../../lib/api';
+import { getSocket } from '../../lib/socket';
+import { cn, formatTimeAgo } from '../../lib/utils';
+import { useAuthStore } from '../../stores/auth.store';
+import { useWorkspaceStore } from '../../stores/workspace.store';
+import { COMPANY_DEPARTMENT_DATA } from '../../data/company-departments';
+
+type RmmTab = 'devices' | 'alerts' | 'deploy' | 'settings';
+
+const QUICK_REMOTE_COMMANDS = [
+  {
+    label: 'System Health Snapshot',
+    command: 'Get-ComputerInfo | Select-Object CsName,OsName,OsVersion,CsProcessors | Format-List',
+  },
+  {
+    label: 'Flush DNS Cache',
+    command: 'ipconfig /flushdns',
+  },
+  {
+    label: 'Restart Print Spooler',
+    command: 'Restart-Service -Name Spooler -Force; Get-Service Spooler',
+  },
+  {
+    label: 'Top Memory Processes',
+    command: 'Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 10 Name,Id,@{N="MB";E={[math]::Round($_.WorkingSet64/1MB,1)}}',
+  },
+  {
+    label: 'Pending Windows Updates',
+    command: '$s = New-Object -ComObject Microsoft.Update.Session; $r = $s.CreateUpdateSearcher().Search("IsInstalled=0"); $r.Updates | Select-Object Title',
+  },
+];
+
+function getDeviceIcon(type?: string) {
+  switch (type) {
+    case 'SERVER':
+      return Server;
+    case 'LAPTOP':
+      return Laptop;
+    case 'NETWORK':
+      return Network;
+    case 'PRINTER':
+      return Printer;
+    case 'SERVICE':
+      return Globe;
+    default:
+      return Monitor;
+  }
+}
+
+function getStatusBadge(status?: string) {
+  switch (status) {
+    case 'ONLINE':
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+          Online
+        </span>
+      );
+    case 'WARNING':
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-200">
+          <AlertTriangle className="w-3 h-3 text-amber-600" />
+          Warning
+        </span>
+      );
+    case 'CRITICAL':
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200">
+          <AlertCircle className="w-3 h-3 text-rose-600" />
+          Critical
+        </span>
+      );
+    case 'OFFLINE':
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-200 text-slate-700 border border-slate-300">
+          <WifiOff className="w-3 h-3 text-slate-500" />
+          Offline
+        </span>
+      );
+    default:
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200">
+          <Clock className="w-3 h-3 text-slate-400" />
+          Awaiting Check-in
+        </span>
+      );
+  }
+}
+
+function MetricBar({ label, value }: { label: string; value?: number | null }) {
+  if (value === undefined || value === null || Number.isNaN(Number(value))) {
+    return (
+      <div className="text-[10px] text-slate-400">
+        {label}: <span className="font-mono">—</span>
+      </div>
+    );
+  }
+  const pct = Math.max(0, Math.min(100, Math.round(Number(value))));
+  const color =
+    pct >= 90 ? 'bg-rose-500' : pct >= 75 ? 'bg-amber-500' : 'bg-emerald-500';
+  return (
+    <div className="space-y-0.5 min-w-[78px]">
+      <div className="flex items-center justify-between text-[10px]">
+        <span className="text-slate-500">{label}</span>
+        <span className="font-mono font-bold text-slate-800">{pct}%</span>
+      </div>
+      <div className="h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
+        <div className={cn('h-full rounded-full transition-all', color)} style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+}
+
+export function RmmPage() {
+  const { user } = useAuthStore();
+  const { openTab } = useWorkspaceStore();
+  const isManagerOrAdmin = user?.role === 'SYSTEM_ADMIN' || user?.role === 'IT_MANAGER';
+
+  const [activeTab, setActiveTab] = useState<RmmTab>('devices');
+  const [loading, setLoading] = useState(true);
+  const [probingAll, setProbingAll] = useState(false);
+  const [probingId, setProbingId] = useState<string | null>(null);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const [summary, setSummary] = useState<any>({
+    totalDevices: 0,
+    onlineCount: 0,
+    warningCount: 0,
+    criticalCount: 0,
+    offlineCount: 0,
+    openAlertsCount: 0,
+    pendingCommandsCount: 0,
+  });
+  const [devices, setDevices] = useState<any[]>([]);
+  const [alerts, setAlerts] = useState<any[]>([]);
+  const [settings, setSettings] = useState<any>(null);
+  const [scripts, setScripts] = useState<any>(null);
+  const [copiedScriptKey, setCopiedScriptKey] = useState<string | null>(null);
+
+  // Filters
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [companyFilter, setCompanyFilter] = useState('ALL');
+  const [typeFilter, setTypeFilter] = useState('ALL');
+
+  // Add Device / Probe Modal
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [creatingDevice, setCreatingDevice] = useState(false);
+  const [newDevice, setNewDevice] = useState({
+    displayName: '',
+    hostname: '',
+    deviceType: 'SERVER',
+    monitorType: 'HTTP',
+    probeTarget: '',
+    company: 'SCI',
+    department: 'IT',
+    ipAddress: '',
+    assignedToName: '',
+    notes: '',
+  });
+
+  // Device Detail & Remote Shell Modal
+  const [selectedDevice, setSelectedDevice] = useState<any | null>(null);
+  const [deviceCommands, setDeviceCommands] = useState<any[]>([]);
+  const [loadingCommands, setLoadingCommands] = useState(false);
+  const [commandInput, setCommandInput] = useState('');
+  const [presetName, setPresetName] = useState('Custom Command');
+  const [queuingCommand, setQueuingCommand] = useState(false);
+
+  // Settings draft
+  const [settingsDraft, setSettingsDraft] = useState<any>(null);
+  const [savingSettings, setSavingSettings] = useState(false);
+
+  const fetchOverview = async () => {
+    try {
+      setLoading(true);
+      const res = await api.get('/rmm/overview');
+      const data = res.data || {};
+      setSummary(data.summary || {});
+      setDevices(Array.isArray(data.devices) ? data.devices : []);
+      setAlerts(Array.isArray(data.alerts) ? data.alerts : []);
+      if (data.settings) {
+        setSettings(data.settings);
+        setSettingsDraft(data.settings);
+      }
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Failed to load RMM console data.',
+      });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const fetchScripts = async () => {
+    try {
+      const res = await api.get('/rmm/agent-script');
+      setScripts(res.data || null);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    fetchOverview();
+    fetchScripts();
+
+    const s = getSocket();
+    const onNotif = (payload: any) => {
+      if (payload?.type === 'RMM_ALERT') {
+        fetchOverview();
+      }
+    };
+    s.on('notification', onNotif);
+    return () => {
+      s.off('notification', onNotif);
+    };
+  }, []);
+
+  const filteredDevices = useMemo(() => {
+    return devices.filter((d) => {
+      if (statusFilter !== 'ALL' && d.status !== statusFilter) return false;
+      if (companyFilter !== 'ALL' && d.company !== companyFilter) return false;
+      if (typeFilter !== 'ALL' && d.deviceType !== typeFilter) return false;
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        return (
+          (d.displayName || '').toLowerCase().includes(q) ||
+          (d.hostname || '').toLowerCase().includes(q) ||
+          (d.ipAddress || '').toLowerCase().includes(q) ||
+          (d.serialNumber || '').toLowerCase().includes(q) ||
+          (d.assignedToName || '').toLowerCase().includes(q) ||
+          (d.osName || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [devices, statusFilter, companyFilter, typeFilter, searchQuery]);
+
+  const handleCopy = (key: string, text: string) => {
+    navigator.clipboard.writeText(text);
+    setCopiedScriptKey(key);
+    setTimeout(() => setCopiedScriptKey(null), 2000);
+  };
+
+  const handleCreateDevice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      setCreatingDevice(true);
+      await api.post('/rmm/devices', {
+        ...newDevice,
+        hostname: newDevice.hostname.trim() || newDevice.displayName.trim(),
+      });
+      setShowAddModal(false);
+      setNewDevice({
+        displayName: '',
+        hostname: '',
+        deviceType: 'SERVER',
+        monitorType: 'HTTP',
+        probeTarget: '',
+        company: 'SCI',
+        department: 'IT',
+        ipAddress: '',
+        assignedToName: '',
+        notes: '',
+      });
+      setBanner({ type: 'ok', text: 'Monitored device / probe added and checked.' });
+      await fetchOverview();
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Failed to add device.',
+      });
+    } finally {
+      setCreatingDevice(false);
+    }
+  };
+
+  const handleProbeDevice = async (id: string) => {
+    try {
+      setProbingId(id);
+      await api.post(`/rmm/devices/${id}/probe`);
+      await fetchOverview();
+      setBanner({ type: 'ok', text: 'Connectivity & health check completed.' });
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Probe failed.',
+      });
+    } finally {
+      setProbingId(null);
+    }
+  };
+
+  const handleProbeAll = async () => {
+    try {
+      setProbingAll(true);
+      await api.post('/rmm/probe-all');
+      await fetchOverview();
+      setBanner({ type: 'ok', text: 'Checked connectivity across all monitored devices.' });
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Bulk probe failed.',
+      });
+    } finally {
+      setProbingAll(false);
+    }
+  };
+
+  const handleSyncAsset = async (deviceId: string) => {
+    try {
+      setSyncingId(deviceId);
+      const res = await api.post(`/rmm/devices/${deviceId}/sync-asset`);
+      const info = res.data;
+      setBanner({
+        type: 'ok',
+        text:
+          info?.action === 'CREATED_NEW_ASSET'
+            ? `Created new IT Asset ${info.assetTag} in Inventory.`
+            : `Synced hardware specs to existing IT Asset ${info?.assetTag || ''}.`,
+      });
+      await fetchOverview();
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Failed to sync device to IT Assets.',
+      });
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const handleDeleteDevice = async (id: string) => {
+    if (!confirm('Remove this device from RMM monitoring?')) return;
+    try {
+      await api.delete(`/rmm/devices/${id}`);
+      if (selectedDevice?.id === id) setSelectedDevice(null);
+      await fetchOverview();
+      setBanner({ type: 'ok', text: 'Device removed from monitoring.' });
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Failed to delete device.',
+      });
+    }
+  };
+
+  const openDeviceModal = async (device: any) => {
+    setSelectedDevice(device);
+    setCommandInput('');
+    setPresetName('Custom Command');
+    try {
+      setLoadingCommands(true);
+      const res = await api.get(`/rmm/devices/${device.id}/commands`);
+      setDeviceCommands(Array.isArray(res.data) ? res.data : []);
+    } catch {
+      setDeviceCommands([]);
+    } finally {
+      setLoadingCommands(false);
+    }
+  };
+
+  const handleQueueCommand = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedDevice || !commandInput.trim()) return;
+    try {
+      setQueuingCommand(true);
+      const res = await api.post(`/rmm/devices/${selectedDevice.id}/commands`, {
+        command: commandInput.trim(),
+        presetName,
+      });
+      setDeviceCommands((prev) => [res.data, ...prev]);
+      setCommandInput('');
+      setPresetName('Custom Command');
+      setBanner({
+        type: 'ok',
+        text: `Command queued for ${selectedDevice.displayName}. It will execute on next agent check-in.`,
+      });
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Failed to queue remote command.',
+      });
+    } finally {
+      setQueuingCommand(false);
+    }
+  };
+
+  const handleAlertAction = async (
+    alertId: string,
+    action: 'acknowledge' | 'resolve' | 'create-ticket',
+  ) => {
+    try {
+      const res =
+        action === 'create-ticket'
+          ? await api.post(`/rmm/alerts/${alertId}/create-ticket`)
+          : await api.patch(`/rmm/alerts/${alertId}/${action}`);
+
+      await fetchOverview();
+      if (action === 'create-ticket') {
+        const ticketNum = res.data?.ticket?.ticketNumber || res.data?.ticketNumber;
+        setBanner({
+          type: 'ok',
+          text: ticketNum
+            ? `Help Desk Ticket ${ticketNum} created & linked to this RMM alert.`
+            : 'Ticket linked to RMM alert.',
+        });
+      }
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Alert action failed.',
+      });
+    }
+  };
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!settingsDraft) return;
+    try {
+      setSavingSettings(true);
+      const res = await api.patch('/rmm/settings', settingsDraft);
+      setSettings(res.data);
+      setSettingsDraft(res.data);
+      setBanner({ type: 'ok', text: 'RMM thresholds & alert settings updated.' });
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Failed to save settings.',
+      });
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleRegenerateKey = async () => {
+    if (!confirm('Regenerating the enrollment key will require updating existing agents. Continue?')) {
+      return;
+    }
+    try {
+      const res = await api.post('/rmm/settings/regenerate-key');
+      setSettings(res.data);
+      setSettingsDraft(res.data);
+      await fetchScripts();
+      setBanner({ type: 'ok', text: 'New RMM enrollment key generated.' });
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Failed to regenerate key.',
+      });
+    }
+  };
+
+  return (
+    <div className="space-y-5 font-['Inter',sans-serif]">
+      {/* 1. Spiceworks-Style RMM Header */}
+      <div className="bg-gradient-to-r from-slate-950 via-slate-900 to-orange-950/90 border border-slate-800 rounded-2xl p-4 sm:p-6 text-white shadow-xl">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2 flex-wrap mb-1.5">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#F26522]/20 text-orange-300 border border-[#F26522]/40 text-[10px] font-bold uppercase tracking-wider">
+                <Activity className="w-3.5 h-3.5 text-[#F26522]" />
+                Spiceworks-Style RMM &amp; Network Monitor
+              </span>
+              <span className="text-[11px] text-emerald-400 font-semibold flex items-center gap-1">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                Live Telemetry &amp; Auto-Ticketing
+              </span>
+            </div>
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight">
+              Remote Monitoring, Connectivity &amp; Endpoint Management
+            </h1>
+            <p className="text-xs text-slate-300 mt-1 max-w-2xl">
+              Monitor servers, workstations, network switches/firewalls, and web services. Collect live CPU/RAM/Disk telemetry, queue remote PowerShell commands, sync specs to IT Inventory, and convert alerts into Help Desk tickets.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={handleProbeAll}
+              isLoading={probingAll}
+              className="bg-slate-900/80 border-slate-700 text-slate-200 hover:bg-slate-800 text-xs"
+            >
+              <RefreshCw className="w-3.5 h-3.5 mr-1.5" /> Probe All
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setActiveTab('deploy')}
+              className="bg-slate-900/80 border-orange-500/40 text-orange-200 hover:bg-orange-950/60 text-xs"
+            >
+              <Terminal className="w-3.5 h-3.5 mr-1.5" /> Agent &amp; LAN Scanner
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setShowAddModal(true)}
+              className="bg-[#F26522] hover:bg-[#d95314] text-white font-semibold text-xs shadow-sm"
+            >
+              <Plus className="w-3.5 h-3.5 mr-1.5" /> Add Device / Probe
+            </Button>
+          </div>
+        </div>
+
+        {/* KPI Cards */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 mt-4 pt-4 border-t border-white/10 text-xs">
+          <div className="bg-slate-950/50 rounded-xl p-3 border border-white/10">
+            <span className="text-[10px] text-slate-400 uppercase font-bold block">Total Monitored</span>
+            <span className="text-xl font-bold text-white">{summary.totalDevices || 0}</span>
+          </div>
+          <div className="bg-slate-950/50 rounded-xl p-3 border border-emerald-500/20">
+            <span className="text-[10px] text-emerald-300 uppercase font-bold block">Online</span>
+            <span className="text-xl font-bold text-emerald-300">{summary.onlineCount || 0}</span>
+          </div>
+          <div className="bg-slate-950/50 rounded-xl p-3 border border-amber-500/20">
+            <span className="text-[10px] text-amber-300 uppercase font-bold block">Warnings</span>
+            <span className="text-xl font-bold text-amber-300">{summary.warningCount || 0}</span>
+          </div>
+          <div className="bg-slate-950/50 rounded-xl p-3 border border-rose-500/20">
+            <span className="text-[10px] text-rose-300 uppercase font-bold block">Critical</span>
+            <span className="text-xl font-bold text-rose-300">{summary.criticalCount || 0}</span>
+          </div>
+          <div className="bg-slate-950/50 rounded-xl p-3 border border-slate-500/30">
+            <span className="text-[10px] text-slate-300 uppercase font-bold block">Offline</span>
+            <span className="text-xl font-bold text-slate-200">{summary.offlineCount || 0}</span>
+          </div>
+          <div className="bg-slate-950/50 rounded-xl p-3 border border-orange-500/25">
+            <span className="text-[10px] text-orange-300 uppercase font-bold block">Open Alerts</span>
+            <span className="text-xl font-bold text-orange-300">{summary.openAlertsCount || 0}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Feedback Banner */}
+      {banner && (
+        <div
+          className={cn(
+            'p-3 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2',
+            banner.type === 'ok'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-rose-50 border-rose-200 text-rose-900',
+          )}
+        >
+          <div className="flex items-center gap-2">
+            {banner.type === 'ok' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            )}
+            <span>{banner.text}</span>
+          </div>
+          <button type="button" onClick={() => setBanner(null)} className="p-0.5 hover:opacity-75">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Navigation Tabs */}
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar border-b border-slate-200 pb-2 text-xs">
+        {[
+          { id: 'devices', label: `Monitored Devices (${devices.length})`, icon: Monitor },
+          { id: 'alerts', label: `Alerts & Tickets (${summary.openAlertsCount || 0})`, icon: AlertTriangle },
+          { id: 'deploy', label: 'Agent & LAN Scanner Setup', icon: Terminal },
+          ...(isManagerOrAdmin ? [{ id: 'settings', label: 'Thresholds & Key', icon: Settings }] : []),
+        ].map((tab) => {
+          const TabIcon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id as RmmTab)}
+              className={cn(
+                'px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors',
+                active
+                  ? 'bg-[#F26522] text-white shadow-xs'
+                  : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50',
+              )}
+            >
+              <TabIcon className="w-3.5 h-3.5" />
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* TAB 1: DEVICES & CONNECTIVITY */}
+      {activeTab === 'devices' && (
+        <Card className="shadow-sm border-slate-200">
+          <CardHeader className="py-3.5 border-b border-slate-100 bg-slate-50/70">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search host, IP, user, serial, OS..."
+                  className="w-full bg-white border border-slate-200 rounded-lg pl-8 pr-3 py-1.5 text-xs"
+                />
+              </div>
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs"
+              >
+                <option value="ALL">Status: All</option>
+                <option value="ONLINE">Online</option>
+                <option value="WARNING">Warning</option>
+                <option value="CRITICAL">Critical</option>
+                <option value="OFFLINE">Offline</option>
+                <option value="UNKNOWN">Awaiting Check-in</option>
+              </select>
+              <select
+                value={companyFilter}
+                onChange={(e) => setCompanyFilter(e.target.value)}
+                className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs"
+              >
+                <option value="ALL">Company: All</option>
+                {COMPANY_DEPARTMENT_DATA.map((c) => (
+                  <option key={c.id} value={c.name}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={typeFilter}
+                onChange={(e) => setTypeFilter(e.target.value)}
+                className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs"
+              >
+                <option value="ALL">Type: All Devices</option>
+                <option value="SERVER">Servers</option>
+                <option value="WORKSTATION">Workstations</option>
+                <option value="LAPTOP">Laptops</option>
+                <option value="NETWORK">Network / Firewall / Switch</option>
+                <option value="PRINTER">Printers</option>
+                <option value="SERVICE">Cloud / HTTP / TCP Probes</option>
+              </select>
+            </div>
+          </CardHeader>
+
+          <CardContent className="p-0">
+            {loading && devices.length === 0 ? (
+              <div className="p-12 text-center text-xs text-slate-400">Loading RMM devices...</div>
+            ) : filteredDevices.length === 0 ? (
+              <div className="p-10 text-center space-y-3">
+                <Wifi className="w-10 h-10 text-slate-300 mx-auto" />
+                <p className="text-xs font-bold text-slate-700">No Monitored Devices Yet</p>
+                <p className="text-[11px] text-slate-500 max-w-md mx-auto">
+                  Add a web/TCP connectivity monitor (firewall, portal, VPN) or deploy the lightweight PowerShell RMM agent / LAN Scanner on your company PCs and servers.
+                </p>
+                <div className="flex items-center justify-center gap-2 pt-1 flex-wrap">
+                  <Button size="sm" onClick={() => setShowAddModal(true)} className="bg-[#F26522] text-white text-xs">
+                    <Plus className="w-3.5 h-3.5 mr-1" /> Add HTTP/TCP Probe or Device
+                  </Button>
+                  <Button size="sm" variant="outline" onClick={() => setActiveTab('deploy')} className="text-xs">
+                    <Terminal className="w-3.5 h-3.5 mr-1" /> Get Agent Script
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <>
+                {/* Mobile Card List (< md) */}
+                <div className="md:hidden divide-y divide-slate-100">
+                  {filteredDevices.map((d) => {
+                    const DevIcon = getDeviceIcon(d.deviceType);
+                    return (
+                      <div key={d.id} className="p-3.5 space-y-2.5 text-xs">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-8 h-8 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+                              <DevIcon className="w-4 h-4" />
+                            </div>
+                            <div className="min-w-0">
+                              <p className="font-bold text-slate-900 truncate">{d.displayName || d.hostname}</p>
+                              <p className="text-[11px] text-slate-500 font-mono truncate">
+                                {d.ipAddress || d.probeTarget || d.hostname}
+                              </p>
+                            </div>
+                          </div>
+                          {getStatusBadge(d.status)}
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2">
+                          <MetricBar label="CPU" value={d.metrics?.cpuPercent} />
+                          <MetricBar label="RAM" value={d.metrics?.ramUsedPercent} />
+                          <MetricBar label="Disk" value={d.metrics?.diskUsedPercent} />
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
+                          <span>
+                            <strong>{d.company}</strong> {d.assignedToName ? `• ${d.assignedToName}` : ''}
+                          </span>
+                          <span>
+                            {d.lastSeenAt ? `Seen ${formatTimeAgo(d.lastSeenAt)}` : 'Never checked in'}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => handleProbeDevice(d.id)}
+                            isLoading={probingId === d.id}
+                            className="text-[11px] h-7 px-2"
+                          >
+                            <RefreshCw className="w-3 h-3 mr-1" /> Probe
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => openDeviceModal(d)}
+                            className="text-[11px] h-7 px-2"
+                          >
+                            <Terminal className="w-3 h-3 mr-1" /> Remote / Details
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Desktop Table (>= md) */}
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full min-w-[900px] text-left text-xs">
+                    <thead className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-100">
+                      <tr>
+                        <th className="py-2.5 px-4">Device / Endpoint</th>
+                        <th className="py-2.5 px-3">Status</th>
+                        <th className="py-2.5 px-3">Company &amp; User</th>
+                        <th className="py-2.5 px-3">OS / Hardware</th>
+                        <th className="py-2.5 px-3">Telemetry (CPU / RAM / Disk)</th>
+                        <th className="py-2.5 px-3">Last Seen</th>
+                        <th className="py-2.5 px-4 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredDevices.map((d) => {
+                        const DevIcon = getDeviceIcon(d.deviceType);
+                        return (
+                          <tr
+                            key={d.id}
+                            onClick={() => openDeviceModal(d)}
+                            className="hover:bg-orange-50/30 cursor-pointer transition-colors"
+                          >
+                            <td className="py-3 px-4">
+                              <div className="flex items-center gap-2.5">
+                                <div className="w-8 h-8 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+                                  <DevIcon className="w-4 h-4" />
+                                </div>
+                                <div className="min-w-0">
+                                  <p className="font-bold text-slate-900 truncate max-w-[200px]">
+                                    {d.displayName || d.hostname}
+                                  </p>
+                                  <p className="text-[10px] font-mono text-slate-500 truncate max-w-[210px]">
+                                    {d.ipAddress || d.probeTarget || d.hostname}
+                                    {d.metrics?.latencyMs ? ` • ${d.metrics.latencyMs}ms` : ''}
+                                  </p>
+                                </div>
+                              </div>
+                            </td>
+                            <td className="py-3 px-3">
+                              <div className="space-y-0.5">
+                                {getStatusBadge(d.status)}
+                                {d.statusReason && (
+                                  <p className="text-[10px] text-slate-500 truncate max-w-[160px]" title={d.statusReason}>
+                                    {d.statusReason}
+                                  </p>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-3 px-3">
+                              <p className="font-semibold text-slate-800">{d.company || 'SCI'}</p>
+                              <p className="text-[10px] text-slate-500 truncate max-w-[140px]">
+                                {d.assignedToName || d.loggedInUser || d.department || '—'}
+                              </p>
+                            </td>
+                            <td className="py-3 px-3">
+                              <p className="text-slate-800 truncate max-w-[170px]">{d.osName || d.monitorType}</p>
+                              <p className="text-[10px] font-mono text-slate-400 truncate max-w-[170px]">
+                                {d.assetTag ? `${d.assetTag}` : d.serialNumber || d.model || '—'}
+                              </p>
+                            </td>
+                            <td className="py-3 px-3">
+                              <div className="grid grid-cols-3 gap-2 min-w-[240px]">
+                                <MetricBar label="CPU" value={d.metrics?.cpuPercent} />
+                                <MetricBar label="RAM" value={d.metrics?.ramUsedPercent} />
+                                <MetricBar label="Disk" value={d.metrics?.diskUsedPercent} />
+                              </div>
+                            </td>
+                            <td className="py-3 px-3 text-[11px] text-slate-500 whitespace-nowrap">
+                              {d.lastSeenAt ? formatTimeAgo(d.lastSeenAt) : 'Never'}
+                            </td>
+                            <td
+                              className="py-3 px-4 text-right"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={probingId === d.id}
+                                  onClick={() => handleProbeDevice(d.id)}
+                                  title="Probe Connectivity Now"
+                                  className="p-1.5 rounded-md border border-slate-200 text-slate-600 hover:text-blue-700 hover:bg-blue-50"
+                                >
+                                  <RefreshCw className={cn('w-3.5 h-3.5', probingId === d.id && 'animate-spin')} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openDeviceModal(d)}
+                                  title="Remote Commands & Telemetry"
+                                  className="p-1.5 rounded-md border border-slate-200 text-slate-600 hover:text-[#d95314] hover:bg-orange-50"
+                                >
+                                  <Terminal className="w-3.5 h-3.5" />
+                                </button>
+                                {isManagerOrAdmin && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={syncingId === d.id}
+                                      onClick={() => handleSyncAsset(d.id)}
+                                      title="Sync to IT Assets Inventory"
+                                      className="p-1.5 rounded-md border border-slate-200 text-slate-600 hover:text-emerald-700 hover:bg-emerald-50"
+                                    >
+                                      <Boxes className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteDevice(d.id)}
+                                      title="Remove Device"
+                                      className="p-1.5 rounded-md border border-rose-200 text-rose-600 hover:bg-rose-50"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* TAB 2: ALERTS & AUTO-TICKETING */}
+      {activeTab === 'alerts' && (
+        <Card className="shadow-sm border-slate-200">
+          <CardHeader className="py-3.5 border-b border-slate-100 bg-slate-50/70">
+            <CardTitle className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600" />
+              <span>RMM Threshold Alerts &amp; Help Desk Escalation ({alerts.length})</span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="p-0 divide-y divide-slate-100">
+            {alerts.length === 0 ? (
+              <div className="p-12 text-center space-y-2">
+                <CheckCircle2 className="w-9 h-9 text-emerald-500 mx-auto" />
+                <p className="text-xs font-bold text-slate-700">All Systems Normal</p>
+                <p className="text-[11px] text-slate-500">No threshold breaches or connectivity alerts detected.</p>
+              </div>
+            ) : (
+              alerts.map((a) => (
+                <div
+                  key={a.id}
+                  className="p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs hover:bg-slate-50/70"
+                >
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span
+                        className={cn(
+                          'px-2 py-0.5 rounded-full text-[10px] font-bold border',
+                          a.severity === 'CRITICAL'
+                            ? 'bg-rose-100 text-rose-800 border-rose-200'
+                            : 'bg-amber-100 text-amber-900 border-amber-200',
+                        )}
+                      >
+                        {a.severity}
+                      </span>
+                      <span className="font-bold text-slate-900">{a.displayName || a.hostname}</span>
+                      <span className="font-mono text-[10px] text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
+                        {a.metricKey}
+                      </span>
+                      <span
+                        className={cn(
+                          'px-2 py-0.5 rounded-full text-[10px] font-semibold',
+                          a.status === 'RESOLVED'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : a.status === 'ACKNOWLEDGED'
+                            ? 'bg-blue-50 text-blue-700'
+                            : 'bg-orange-50 text-[#d95314]',
+                        )}
+                      >
+                        {a.status}
+                      </span>
+                    </div>
+                    <p className="text-slate-700">{a.message}</p>
+                    <p className="text-[10px] text-slate-400">
+                      {a.company} • Detected {formatTimeAgo(a.createdAt)}
+                      {a.linkedTicketNumber ? ` • Linked Ticket: ${a.linkedTicketNumber}` : ''}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap shrink-0">
+                    {a.linkedTicketId ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          openTab({
+                            id: `ticket-${a.linkedTicketId}`,
+                            type: 'ticket-detail',
+                            label: `#${a.linkedTicketNumber}`,
+                            entityId: a.linkedTicketId,
+                            ticketNumber: a.linkedTicketNumber,
+                          })
+                        }
+                        className="text-xs border-blue-200 text-blue-700 hover:bg-blue-50"
+                      >
+                        <TicketIcon className="w-3.5 h-3.5 mr-1" /> Open {a.linkedTicketNumber}
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        onClick={() => handleAlertAction(a.id, 'create-ticket')}
+                        className="bg-[#F26522] hover:bg-[#d95314] text-white text-xs font-semibold"
+                      >
+                        <TicketIcon className="w-3.5 h-3.5 mr-1" /> Create Ticket
+                      </Button>
+                    )}
+
+                    {a.status === 'OPEN' && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleAlertAction(a.id, 'acknowledge')}
+                        className="text-xs"
+                      >
+                        Acknowledge
+                      </Button>
+                    )}
+
+                    {a.status !== 'RESOLVED' && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleAlertAction(a.id, 'resolve')}
+                        className="text-xs border-emerald-200 text-emerald-700 hover:bg-emerald-50"
+                      >
+                        Resolve
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* TAB 3: AGENT & SPICEWORKS LAN SCANNER DEPLOYMENT */}
+      {activeTab === 'deploy' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <Card className="shadow-sm border-slate-200">
+            <CardHeader className="py-3.5 border-b border-slate-100 bg-slate-50/70 flex flex-row items-center justify-between gap-2">
+              <CardTitle className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-2">
+                <Monitor className="w-4 h-4 text-blue-600" />
+                <span>1. Windows Endpoint Agent (PowerShell)</span>
+              </CardTitle>
+              {scripts?.windowsPs1 && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => handleCopy('win', scripts.windowsPs1)}
+                  className="text-xs"
+                >
+                  {copiedScriptKey === 'win' ? (
+                    <><Check className="w-3.5 h-3.5 mr-1 text-emerald-600" /> Copied</>
+                  ) : (
+                    <><Copy className="w-3.5 h-3.5 mr-1" /> Copy Script</>
+                  )}
+                </Button>
+              )}
+            </CardHeader>
+            <CardContent className="p-4 space-y-2 text-xs">
+              <p className="text-slate-600 leading-relaxed">
+                Run on any company Windows PC or Server (or schedule via Windows Task Scheduler every 1 minute) to push CPU, RAM, Disk, Serial Number, OS, logged-in user, and execute queued remote commands.
+              </p>
+              <pre className="bg-slate-950 text-emerald-300 p-3 rounded-xl text-[10px] font-mono overflow-x-auto max-h-72">
+                {scripts?.windowsPs1 || 'Loading agent script...'}
+              </pre>
+            </CardContent>
+          </Card>
+
+          <Card className="shadow-sm border-slate-200">
+            <CardHeader className="py-3.5 border-b border-slate-100 bg-slate-50/70 flex flex-row items-center justify-between gap-2">
+              <CardTitle className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-2">
+                <Network className="w-4 h-4 text-[#F26522]" />
+                <span>2. Spiceworks-Style LAN Subnet Scanner</span>
+              </CardTitle>
+              {scripts?.lanScannerPs1 && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => handleCopy('lan', scripts.lanScannerPs1)}
+                  className="text-xs"
+                >
+                  {copiedScriptKey === 'lan' ? (
+                    <><Check className="w-3.5 h-3.5 mr-1 text-emerald-600" /> Copied</>
+                  ) : (
+                    <><Copy className="w-3.5 h-3.5 mr-1" /> Copy Scanner</>
+                  )}
+                </Button>
+              )}
+            </CardHeader>
+            <CardContent className="p-4 space-y-2 text-xs">
+              <p className="text-slate-600 leading-relaxed">
+                Run on one IT workstation inside your office LAN to scan your local subnet (`192.168.x.x`) for switches, printers, servers, and workstations and push live reachability to this cloud console.
+              </p>
+              <pre className="bg-slate-950 text-amber-300 p-3 rounded-xl text-[10px] font-mono overflow-x-auto max-h-72">
+                {scripts?.lanScannerPs1 || 'Loading LAN scanner script...'}
+              </pre>
+            </CardContent>
+          </Card>
+
+          <Card className="lg:col-span-2 shadow-sm border-slate-200">
+            <CardHeader className="py-3.5 border-b border-slate-100 bg-slate-50/70 flex flex-row items-center justify-between gap-2">
+              <CardTitle className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-2">
+                <Server className="w-4 h-4 text-purple-600" />
+                <span>3. Linux / macOS Server Agent (Bash)</span>
+              </CardTitle>
+              {scripts?.linuxBash && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => handleCopy('linux', scripts.linuxBash)}
+                  className="text-xs"
+                >
+                  {copiedScriptKey === 'linux' ? (
+                    <><Check className="w-3.5 h-3.5 mr-1 text-emerald-600" /> Copied</>
+                  ) : (
+                    <><Copy className="w-3.5 h-3.5 mr-1" /> Copy Bash</>
+                  )}
+                </Button>
+              )}
+            </CardHeader>
+            <CardContent className="p-4 text-xs">
+              <pre className="bg-slate-950 text-sky-300 p-3 rounded-xl text-[10px] font-mono overflow-x-auto">
+                {scripts?.linuxBash || 'Loading Linux agent script...'}
+              </pre>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      {/* TAB 4: THRESHOLDS & KEY */}
+      {activeTab === 'settings' && isManagerOrAdmin && settingsDraft && (
+        <Card className="max-w-2xl shadow-sm border-slate-200">
+          <CardHeader className="py-3.5 border-b border-slate-100 bg-slate-50/70">
+            <CardTitle className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-emerald-600" />
+              <span>RMM Thresholds, Auto-Ticketing &amp; Enrollment Key</span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="p-5 space-y-5 text-xs">
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+              <label className="block text-[11px] font-bold text-slate-700">
+                Agent Enrollment Key (`x-rmm-key`)
+              </label>
+              <div className="flex items-center gap-2 flex-wrap">
+                <code className="flex-1 min-w-[200px] bg-white border border-slate-200 rounded-lg px-3 py-2 font-mono text-xs text-slate-900 break-all">
+                  {settings?.enrollmentKey}
+                </code>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => handleCopy('key', settings?.enrollmentKey || '')}
+                >
+                  {copiedScriptKey === 'key' ? 'Copied' : 'Copy Key'}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleRegenerateKey}
+                  className="text-rose-700 border-rose-200 hover:bg-rose-50"
+                >
+                  Regenerate
+                </Button>
+              </div>
+            </div>
+
+            <form onSubmit={handleSaveSettings} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Offline Threshold (Minutes)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1440}
+                    value={settingsDraft.offlineThresholdMinutes}
+                    onChange={(e) =>
+                      setSettingsDraft((s: any) => ({
+                        ...s,
+                        offlineThresholdMinutes: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    CPU Alert Threshold (%)
+                  </label>
+                  <input
+                    type="number"
+                    min={50}
+                    max={100}
+                    value={settingsDraft.cpuAlertThreshold}
+                    onChange={(e) =>
+                      setSettingsDraft((s: any) => ({
+                        ...s,
+                        cpuAlertThreshold: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    RAM Alert Threshold (%)
+                  </label>
+                  <input
+                    type="number"
+                    min={50}
+                    max={100}
+                    value={settingsDraft.ramAlertThreshold}
+                    onChange={(e) =>
+                      setSettingsDraft((s: any) => ({
+                        ...s,
+                        ramAlertThreshold: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Disk Critical Threshold (%)
+                  </label>
+                  <input
+                    type="number"
+                    min={50}
+                    max={100}
+                    value={settingsDraft.diskAlertThreshold}
+                    onChange={(e) =>
+                      setSettingsDraft((s: any) => ({
+                        ...s,
+                        diskAlertThreshold: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-1">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settingsDraft.autoCreateTickets)}
+                    onChange={(e) =>
+                      setSettingsDraft((s: any) => ({
+                        ...s,
+                        autoCreateTickets: e.target.checked,
+                      }))
+                    }
+                    className="rounded text-[#F26522]"
+                  />
+                  <span className="font-medium text-slate-800">
+                    Automatically create a Help Desk Ticket on Critical RMM alerts
+                  </span>
+                </label>
+
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settingsDraft.syncToAssets)}
+                    onChange={(e) =>
+                      setSettingsDraft((s: any) => ({
+                        ...s,
+                        syncToAssets: e.target.checked,
+                      }))
+                    }
+                    className="rounded text-[#F26522]"
+                  />
+                  <span className="font-medium text-slate-800">
+                    Auto-sync telemetry to linked IT Assets Inventory records
+                  </span>
+                </label>
+              </div>
+
+              <Button
+                type="submit"
+                isLoading={savingSettings}
+                className="bg-[#F26522] hover:bg-[#d95314] text-white font-semibold"
+              >
+                Save RMM Settings
+              </Button>
+            </form>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* MODAL: ADD DEVICE / HTTP-TCP PROBE */}
+      {showAddModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm">
+          <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Add Monitored Device or Probe</h3>
+                <p className="text-[11px] text-slate-500">
+                  Register an HTTP/HTTPS service, TCP port (firewall/VPN/RDP), or pre-register an endpoint.
+                </p>
+              </div>
+              <button type="button" onClick={() => setShowAddModal(false)} className="p-1 text-slate-400">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateDevice} className="p-5 space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Display Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={newDevice.displayName}
+                    onChange={(e) => setNewDevice((s) => ({ ...s, displayName: e.target.value }))}
+                    placeholder="e.g. Colombo HQ Firewall / ERP Web"
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Hostname</label>
+                  <input
+                    type="text"
+                    value={newDevice.hostname}
+                    onChange={(e) => setNewDevice((s) => ({ ...s, hostname: e.target.value }))}
+                    placeholder="e.g. SCI-FW-01"
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Monitor Mode</label>
+                  <select
+                    value={newDevice.monitorType}
+                    onChange={(e) => setNewDevice((s) => ({ ...s, monitorType: e.target.value }))}
+                    className="w-full border border-slate-300 rounded-lg px-2.5 py-2 bg-white"
+                  >
+                    <option value="HTTP">HTTP / HTTPS URL Probe</option>
+                    <option value="TCP">TCP Port Probe (host:port)</option>
+                    <option value="AGENT">Endpoint Agent (Heartbeats)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Device Type</label>
+                  <select
+                    value={newDevice.deviceType}
+                    onChange={(e) => setNewDevice((s) => ({ ...s, deviceType: e.target.value }))}
+                    className="w-full border border-slate-300 rounded-lg px-2.5 py-2 bg-white"
+                  >
+                    <option value="SERVICE">Web / Cloud Service</option>
+                    <option value="NETWORK">Network / Firewall / Switch</option>
+                    <option value="SERVER">Server</option>
+                    <option value="WORKSTATION">Workstation</option>
+                    <option value="LAPTOP">Laptop</option>
+                    <option value="PRINTER">Printer</option>
+                  </select>
+                </div>
+              </div>
+
+              {(newDevice.monitorType === 'HTTP' || newDevice.monitorType === 'TCP') && (
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    {newDevice.monitorType === 'HTTP' ? 'Probe URL *' : 'Target Host:Port *'}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newDevice.probeTarget}
+                    onChange={(e) => setNewDevice((s) => ({ ...s, probeTarget: e.target.value }))}
+                    placeholder={
+                      newDevice.monitorType === 'HTTP'
+                        ? 'https://example.com/health'
+                        : '203.x.x.x:443'
+                    }
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 font-mono"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Company</label>
+                  <select
+                    value={newDevice.company}
+                    onChange={(e) => setNewDevice((s) => ({ ...s, company: e.target.value }))}
+                    className="w-full border border-slate-300 rounded-lg px-2.5 py-2 bg-white"
+                  >
+                    {COMPANY_DEPARTMENT_DATA.map((c) => (
+                      <option key={c.id} value={c.name}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Assigned User / Owner</label>
+                  <input
+                    type="text"
+                    value={newDevice.assignedToName}
+                    onChange={(e) => setNewDevice((s) => ({ ...s, assignedToName: e.target.value }))}
+                    placeholder="Optional staff name"
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                <Button type="button" variant="outline" size="sm" onClick={() => setShowAddModal(false)}>
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  size="sm"
+                  isLoading={creatingDevice}
+                  className="bg-[#F26522] hover:bg-[#d95314] text-white font-semibold"
+                >
+                  Save &amp; Run Probe
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: DEVICE TELEMETRY & REMOTE COMMAND QUEUE */}
+      {selectedDevice && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm">
+          <div className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="px-5 py-4 border-b border-slate-100 bg-slate-50 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-sm font-bold text-slate-900 truncate">
+                    {selectedDevice.displayName || selectedDevice.hostname}
+                  </h3>
+                  {getStatusBadge(selectedDevice.status)}
+                </div>
+                <p className="text-[11px] text-slate-500 font-mono truncate mt-0.5">
+                  {selectedDevice.hostname} • {selectedDevice.ipAddress || selectedDevice.probeTarget || 'No IP'}
+                  {selectedDevice.assetTag ? ` • Asset ${selectedDevice.assetTag}` : ''}
+                </p>
+              </div>
+              <button type="button" onClick={() => setSelectedDevice(null)} className="p-1 text-slate-400">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              {/* Hardware / OS Snapshot */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+                <div><span className="text-[10px] text-slate-400 block">OS</span><strong>{selectedDevice.osName || '—'}</strong></div>
+                <div><span className="text-[10px] text-slate-400 block">Model</span><strong>{selectedDevice.model || '—'}</strong></div>
+                <div><span className="text-[10px] text-slate-400 block">Serial</span><strong className="font-mono">{selectedDevice.serialNumber || '—'}</strong></div>
+                <div><span className="text-[10px] text-slate-400 block">Processor</span><strong className="truncate block">{selectedDevice.processor || '—'}</strong></div>
+                <div><span className="text-[10px] text-slate-400 block">RAM / Disk</span><strong>{selectedDevice.ramTotalGb ? `${selectedDevice.ramTotalGb} GB` : '—'} / {selectedDevice.diskTotalGb ? `${selectedDevice.diskTotalGb} GB` : '—'}</strong></div>
+                <div><span className="text-[10px] text-slate-400 block">Logged User</span><strong>{selectedDevice.loggedInUser || selectedDevice.assignedToName || '—'}</strong></div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3 p-3 rounded-xl border border-slate-200 bg-white">
+                <MetricBar label="CPU Usage" value={selectedDevice.metrics?.cpuPercent} />
+                <MetricBar label="RAM Usage" value={selectedDevice.metrics?.ramUsedPercent} />
+                <MetricBar label="Disk Usage" value={selectedDevice.metrics?.diskUsedPercent} />
+              </div>
+
+              {/* Remote Command Queue */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <span className="font-bold text-slate-800 flex items-center gap-1.5">
+                    <Terminal className="w-4 h-4 text-[#F26522]" />
+                    Remote Command Queue (Executes on next Agent check-in)
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {QUICK_REMOTE_COMMANDS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => {
+                        setCommandInput(preset.command);
+                        setPresetName(preset.label);
+                      }}
+                      className="px-2 py-1 rounded-md bg-slate-100 hover:bg-orange-50 hover:text-[#d95314] border border-slate-200 text-[10px] font-semibold transition-colors"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                <form onSubmit={handleQueueCommand} className="flex gap-2">
+                  <input
+                    type="text"
+                    value={commandInput}
+                    onChange={(e) => setCommandInput(e.target.value)}
+                    placeholder="PowerShell or shell command to queue..."
+                    className="flex-1 border border-slate-300 rounded-lg px-3 py-1.5 font-mono text-[11px]"
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    isLoading={queuingCommand}
+                    className="bg-slate-900 hover:bg-slate-800 text-white text-xs"
+                  >
+                    <Play className="w-3 h-3 mr-1" /> Queue
+                  </Button>
+                </form>
+
+                {/* Command History */}
+                <div className="space-y-2 max-h-56 overflow-y-auto">
+                  {loadingCommands ? (
+                    <p className="text-slate-400 text-[11px]">Loading command history...</p>
+                  ) : deviceCommands.length === 0 ? (
+                    <p className="text-slate-400 text-[11px] italic">No remote commands queued for this device yet.</p>
+                  ) : (
+                    deviceCommands.map((cmd) => (
+                      <div key={cmd.id} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-800">{cmd.presetName}</span>
+                          <span
+                            className={cn(
+                              'px-1.5 py-0.5 rounded text-[9px] font-bold',
+                              cmd.status === 'COMPLETED'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : cmd.status === 'FAILED'
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-amber-100 text-amber-800',
+                            )}
+                          >
+                            {cmd.status}
+                          </span>
+                        </div>
+                        <code className="block text-[10px] text-slate-600 font-mono truncate">{cmd.command}</code>
+                        {(cmd.stdout || cmd.stderr) && (
+                          <pre className="bg-slate-950 text-slate-100 p-2 rounded-lg text-[10px] font-mono overflow-x-auto max-h-28">
+                            {cmd.stdout || cmd.stderr}
+                          </pre>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 border-t border-slate-100 bg-slate-50 flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                {isManagerOrAdmin && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    isLoading={syncingId === selectedDevice.id}
+                    onClick={() => handleSyncAsset(selectedDevice.id)}
+                  >
+                    <Boxes className="w-3.5 h-3.5 mr-1.5" /> Sync to IT Assets
+                  </Button>
+                )}
+              </div>
+              <Button type="button" size="sm" variant="outline" onClick={() => setSelectedDevice(null)}>
+                Close
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

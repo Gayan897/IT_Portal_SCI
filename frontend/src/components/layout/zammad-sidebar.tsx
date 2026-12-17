@@ -19,6 +19,7 @@ import {
   Laptop,
   UserPlus,
   X,
+  Activity,
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { useWorkspaceStore } from '../../stores/workspace.store';
@@ -213,6 +214,7 @@ export function ZammadSidebar() {
   const isHodAssetRequestsActive = activeTabId === 'hod-asset-requests';
   const isHodAssetsActive = activeTabId === 'hod-assets';
   const isTasksActive = activeTabId === 'daily-tasks';
+  const isRmmActive = activeTabId === 'rmm-monitor';
   const isNotificationsActive = sidebarPanel === 'notifications';
   const isDepartmentHeadsActive = activeTabId === 'admin';
   const isSettingsActive = activeTabId === 'settings';
@@ -376,6 +378,18 @@ export function ZammadSidebar() {
             label: 'Daily Operational Tasks',
             isActive: isTasksActive,
             action: handleTasks,
+          },
+          {
+            id: 'rmm-monitor',
+            icon: Activity,
+            label: 'RMM & Network Monitor',
+            isActive: isRmmActive,
+            action: () =>
+              openTab({
+                id: 'rmm-monitor',
+                type: 'rmm',
+                label: 'RMM & Network Monitor',
+              }),
           },
         ]
       : []),
