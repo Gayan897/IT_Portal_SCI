@@ -8,6 +8,11 @@ import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useAuthStore } from '../../stores/auth.store';
 import { useNotificationsStore, AppNotification } from '../../stores/notifications.store';
 import { getSocket } from '../../lib/socket';
+import {
+  reportRmmRuntimeError,
+  sendRmmSessionCheckin,
+  sendRmmSessionOffline,
+} from '../../lib/rmm-session';
 
 // Page Views
 import { DashboardPage } from '../../pages/dashboard/index';
@@ -68,6 +73,47 @@ export function AppLayout() {
       window.removeEventListener('sci:notifications-updated', onRefresh);
     };
   }, [user?.id, fetchNotifications, pushRealtimeNotification]);
+
+  // Automatic zero-script RMM heartbeat on login, online/offline network detection, & tab close
+  useEffect(() => {
+    if (!user?.id) return;
+    void sendRmmSessionCheckin();
+
+    const heartbeatTimer = setInterval(() => {
+      if (navigator.onLine) {
+        void sendRmmSessionCheckin();
+      }
+    }, 45_000);
+
+    const onOnline = () => {
+      void sendRmmSessionCheckin();
+    };
+    const onOffline = () => {
+      void sendRmmSessionOffline('Device lost network connectivity', true);
+    };
+    const onPageHide = () => {
+      void sendRmmSessionOffline('Portal window closed / disconnected', false);
+    };
+    const onWindowError = (event: ErrorEvent) => {
+      const msg = event?.message || 'Unhandled browser runtime error';
+      if (msg && !msg.includes('ResizeObserver')) {
+        void reportRmmRuntimeError('Client Application Error', msg, 'SOFTWARE_ERROR');
+      }
+    };
+
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('error', onWindowError);
+
+    return () => {
+      clearInterval(heartbeatTimer);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('error', onWindowError);
+    };
+  }, [user?.id]);
 
   useEffect(() => {
     if (!toast) return;

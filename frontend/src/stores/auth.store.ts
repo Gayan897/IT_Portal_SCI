@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { User } from '../types';
 import { api } from '../lib/api';
 import { connectSocket, disconnectSocket } from '../lib/socket';
+import { sendRmmSessionOffline } from '../lib/rmm-session';
 import { useNotificationsStore } from './notifications.store';
 
 interface AuthState {
@@ -46,6 +47,7 @@ export const useAuthStore = create<AuthState>((set) => ({
 
   logout: async () => {
     try {
+      await sendRmmSessionOffline('User signed out of IT Portal', false);
       await api.post('/auth/logout');
     } catch (e) {
       // ignore

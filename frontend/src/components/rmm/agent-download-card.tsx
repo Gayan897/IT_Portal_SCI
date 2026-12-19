@@ -131,12 +131,12 @@ export function AgentDownloadCard({
                   className={cn(
                     'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider border',
                     isDark
-                      ? 'bg-orange-500/15 text-orange-300 border-orange-500/30'
-                      : 'bg-orange-100 text-[#d95314] border-orange-200',
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                      : 'bg-emerald-100 text-emerald-800 border-emerald-200',
                   )}
                 >
                   <Activity className="w-3 h-3" />
-                  IT Monitoring Agent • Windows PC / Laptop
+                  Auto-Connected On Login (Active)
                 </span>
                 {info && (
                   <span
@@ -160,7 +160,7 @@ export function AgentDownloadCard({
                   isDark ? 'text-white' : 'text-slate-900',
                 )}
               >
-                Download &amp; Install SCI Endpoint Health Agent on Your Computer
+                Endpoint Health Monitor (Auto-Active) &amp; Issue Reporter
               </h3>
               <p
                 className={cn(
@@ -168,7 +168,7 @@ export function AgentDownloadCard({
                   isDark ? 'text-slate-300' : 'text-slate-600',
                 )}
               >
-                Monitors disk health, hardware defects, system errors, and installed software so IT Admin gets instant alerts and resolves issues fast. Download and run the <strong>.bat installer</strong> (or report a device error directly).
+                Your portal login automatically connects your endpoint to IT RMM for live Online/Offline status &amp; hardware asset linking — no script required. Optionally download the agent only if IT requests full Windows drive/software scanning, or click <strong>Report PC Error / Defect</strong> to notify IT Admin immediately.
               </p>
             </div>
           </div>

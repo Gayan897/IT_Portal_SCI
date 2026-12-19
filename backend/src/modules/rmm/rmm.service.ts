@@ -27,7 +27,7 @@ export type RmmDeviceType =
   | 'SERVICE';
 
 export type RmmDeviceStatus = 'ONLINE' | 'WARNING' | 'CRITICAL' | 'OFFLINE' | 'UNKNOWN';
-export type RmmMonitorType = 'AGENT' | 'HTTP' | 'TCP' | 'LAN_PING';
+export type RmmMonitorType = 'AGENT' | 'WEB_SESSION' | 'HTTP' | 'TCP' | 'LAN_PING';
 export type CleanupScope =
   | 'SAFE_SYSTEM_CACHE'
   | 'DEEP_USER_TEMP_AND_CACHE'
@@ -321,6 +321,31 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         return {
           status: 'OFFLINE',
           reason: `No agent heartbeat for > ${settings.offlineThresholdMinutes} min`,
+        };
+      }
+    }
+
+    if (device.monitorType === 'WEB_SESSION') {
+      const offlineAtMs = device.sessionOfflineAt
+        ? new Date(device.sessionOfflineAt).getTime()
+        : 0;
+      if (
+        device.lastProbeStatus === 'DOWN' ||
+        (offlineAtMs && offlineAtMs >= lastSeenMs)
+      ) {
+        return {
+          status: 'OFFLINE',
+          reason:
+            device.lastProbeError ||
+            device.statusReason ||
+            'User session offline / disconnected',
+        };
+      }
+      if (!lastSeenMs) return { status: 'UNKNOWN' };
+      if (nowMs - lastSeenMs > thresholdMs) {
+        return {
+          status: 'OFFLINE',
+          reason: `No active portal heartbeat for > ${settings.offlineThresholdMinutes} min`,
         };
       }
     }
@@ -695,7 +720,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     const settings = await this.getSettings();
     const now = new Date().toISOString();
 
-    if (device.monitorType === 'AGENT' || device.monitorType === 'LAN_PING') {
+    if (device.monitorType === 'AGENT' || device.monitorType === 'WEB_SESSION' || device.monitorType === 'LAN_PING') {
       const computed = this.computeHeartbeatStatus(device, settings);
       await docRef.set(
         {
@@ -780,7 +805,10 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     for (const d of devices) {
       if (d.monitorType === 'HTTP' || d.monitorType === 'TCP') {
         await this.probeDevice(d.id).catch(() => {});
-      } else if (d.monitorType === 'AGENT' && d.lastSeenAt) {
+      } else if (
+        (d.monitorType === 'AGENT' || d.monitorType === 'WEB_SESSION') &&
+        d.lastSeenAt
+      ) {
         const computed = this.computeHeartbeatStatus(d, settings);
         if (computed.status === 'OFFLINE') {
           await this.firebaseService
@@ -2097,6 +2125,336 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         presetName: c.presetName,
       })),
     };
+  }
+
+  private parseUserAgentSummary(uaRaw?: string): {
+    osName: string;
+    browserName: string;
+    isMobile: boolean;
+  } {
+    const ua = String(uaRaw || '');
+    let osName = 'Desktop OS';
+    let isMobile = false;
+
+    if (/Windows NT 10\.0/i.test(ua)) osName = 'Windows 10/11';
+    else if (/Windows NT 6\.3/i.test(ua)) osName = 'Windows 8.1';
+    else if (/Windows NT 6\.1/i.test(ua)) osName = 'Windows 7';
+    else if (/Windows/i.test(ua)) osName = 'Windows';
+    else if (/Android/i.test(ua)) {
+      osName = 'Android';
+      isMobile = true;
+    } else if (/iPhone|iPad|iPod/i.test(ua)) {
+      osName = /iPad/i.test(ua) ? 'iPadOS' : 'iOS';
+      isMobile = true;
+    } else if (/Mac OS X|Macintosh/i.test(ua)) osName = 'macOS';
+    else if (/Linux/i.test(ua)) osName = 'Linux';
+
+    let browserName = 'Browser';
+    if (/Edg\//i.test(ua)) browserName = 'Microsoft Edge';
+    else if (/Chrome\//i.test(ua) && !/Edg\//i.test(ua)) browserName = 'Google Chrome';
+    else if (/Firefox\//i.test(ua)) browserName = 'Mozilla Firefox';
+    else if (/Safari\//i.test(ua) && !/Chrome\//i.test(ua)) browserName = 'Safari';
+
+    return { osName, browserName, isMobile };
+  }
+
+  // Zero-script RMM enrollment & heartbeat on portal login
+  async handleSessionCheckin(payload: any, user: any, clientIp?: string) {
+    const userId = String(user?.sub || user?.id || '').trim();
+    const email = String(user?.email || '').trim().toLowerCase();
+    const displayName = String(
+      user?.displayName ||
+        `${user?.firstName || ''} ${user?.lastName || ''}`.trim() ||
+        email ||
+        'Portal User',
+    ).trim();
+    const company = String(user?.company || 'SCI').trim();
+    const department = String(user?.departmentName || user?.department || '').trim();
+    const ownerRole = String(user?.role || '').trim();
+    const sessionUid = String(payload?.sessionUid || '').trim();
+
+    if (!userId && !email) {
+      throw new BadRequestException('Authenticated user identity is required');
+    }
+
+    const now = new Date().toISOString();
+    const { osName, browserName, isMobile } = this.parseUserAgentSummary(
+      payload?.userAgent,
+    );
+    const norm = (v?: string) => String(v || '').trim().toLowerCase();
+
+    // Find any IT Asset assigned to this user in IT Inventory
+    let linkedAsset: any = null;
+    try {
+      const assetsSnap = await this.firebaseService.collection('assets').get();
+      const userAssets = assetsSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as any) }))
+        .filter((a) => {
+          if (userId && a.assignedToId === userId) return true;
+          if (email && norm(a.assignedToEmail) === email) return true;
+          if (displayName && norm(a.assignedToName) === norm(displayName)) return true;
+          return false;
+        });
+
+      linkedAsset =
+        userAssets.find((a) => {
+          const dt = norm(a.deviceType || a.type);
+          return dt.includes('laptop') || dt.includes('desktop') || dt.includes('workstation');
+        }) ||
+        userAssets[0] ||
+        null;
+    } catch {
+      // ignore lookup error
+    }
+
+    const snap = await this.firebaseService.collection(this.DEVICES_COL).get();
+    const existingDoc =
+      (sessionUid &&
+        snap.docs.find((d) => (d.data() as any)?.sessionUid === sessionUid)) ||
+      snap.docs.find((d) => {
+        const data: any = d.data();
+        if (data.monitorType !== 'AGENT') return false;
+        if (email && norm(data.assignedToEmail) === email) return true;
+        if (linkedAsset?.id && data.assetId === linkedAsset.id) return true;
+        if (
+          linkedAsset?.computerName &&
+          norm(data.hostname) === norm(linkedAsset.computerName)
+        ) {
+          return true;
+        }
+        return false;
+      }) ||
+      snap.docs.find((d) => {
+        const data: any = d.data();
+        return (
+          data.monitorType === 'WEB_SESSION' &&
+          email &&
+          norm(data.assignedToEmail) === email &&
+          norm(data.osName) === norm(osName)
+        );
+      });
+
+    const isNativeAgent = existingDoc?.data()?.monitorType === 'AGENT';
+    const id = existingDoc
+      ? existingDoc.id
+      : `rmm-web-${uuidv4().slice(0, 10)}`;
+    const prev: any = existingDoc ? existingDoc.data() : {};
+
+    if (isNativeAgent) {
+      await this.firebaseService.doc(this.DEVICES_COL, id).set(
+        {
+          sessionUid: sessionUid || prev.sessionUid || '',
+          sessionOnline: true,
+          sessionLastSeenAt: now,
+          sessionOfflineAt: null,
+          browserName,
+          assignedToName: prev.assignedToName || displayName,
+          assignedToEmail: prev.assignedToEmail || email,
+          ownerRole: prev.ownerRole || ownerRole,
+          company: prev.company || company,
+          department: prev.department || department,
+          updatedAt: now,
+        },
+        { merge: true },
+      );
+
+      return {
+        ok: true,
+        mode: 'LINKED_NATIVE_AGENT',
+        deviceId: id,
+        status: prev.status || 'ONLINE',
+      };
+    }
+
+    const deviceType: RmmDeviceType =
+      linkedAsset && norm(linkedAsset.deviceType || linkedAsset.type).includes('laptop')
+        ? 'LAPTOP'
+        : isMobile || payload?.batteryPresent || payload?.batteryLevelPct !== undefined
+        ? 'LAPTOP'
+        : 'WORKSTATION';
+
+    const assetRamNum = linkedAsset?.ram
+      ? parseFloat(String(linkedAsset.ram).replace(/[^\d.]/g, '')) || null
+      : null;
+    const assetDiskStr = String(linkedAsset?.ssd || linkedAsset?.hdd || '').trim();
+    const assetDiskNum = assetDiskStr
+      ? parseFloat(assetDiskStr.replace(/[^\d.]/g, '')) || null
+      : null;
+
+    const hostname =
+      String(linkedAsset?.computerName || '').trim() ||
+      prev.hostname ||
+      `${displayName.replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-|-$/g, '') || 'ENDPOINT'}-WEB`;
+
+    const displayDeviceName =
+      String(linkedAsset?.computerName || '').trim() ||
+      `${displayName} (${osName})`;
+
+    const cleanClientIp = String(clientIp || '').replace(/^::ffff:/, '').trim();
+    const metrics: any = {
+      ...(prev.metrics || {}),
+      latencyMs:
+        payload?.rttMs !== undefined && payload?.rttMs !== null
+          ? Number(payload.rttMs)
+          : prev.metrics?.latencyMs ?? null,
+      hardwareConcurrency:
+        payload?.hardwareConcurrency !== undefined
+          ? Number(payload.hardwareConcurrency)
+          : prev.metrics?.hardwareConcurrency ?? null,
+      deviceMemoryGb:
+        payload?.deviceMemoryGb !== undefined
+          ? Number(payload.deviceMemoryGb)
+          : prev.metrics?.deviceMemoryGb ?? null,
+      downlinkMbps:
+        payload?.downlinkMbps !== undefined
+          ? Number(payload.downlinkMbps)
+          : prev.metrics?.downlinkMbps ?? null,
+      networkType: payload?.networkType || prev.metrics?.networkType || '',
+      batteryLevelPct:
+        payload?.batteryLevelPct !== undefined && payload?.batteryLevelPct !== null
+          ? Number(payload.batteryLevelPct)
+          : prev.metrics?.batteryLevelPct ?? null,
+      batteryCharging:
+        payload?.batteryCharging !== undefined
+          ? Boolean(payload.batteryCharging)
+          : prev.metrics?.batteryCharging ?? null,
+      storageQuotaGb:
+        payload?.storageQuotaGb !== undefined && payload?.storageQuotaGb !== null
+          ? Number(payload.storageQuotaGb)
+          : prev.metrics?.storageQuotaGb ?? null,
+      storageUsageGb:
+        payload?.storageUsageGb !== undefined && payload?.storageUsageGb !== null
+          ? Number(payload.storageUsageGb)
+          : prev.metrics?.storageUsageGb ?? null,
+    };
+
+    const nextDevice: any = {
+      ...prev,
+      id,
+      sessionUid: sessionUid || prev.sessionUid || '',
+      hostname,
+      displayName: displayDeviceName,
+      deviceType,
+      monitorType: 'WEB_SESSION' as RmmMonitorType,
+      company: linkedAsset?.company || company || 'SCI',
+      department: linkedAsset?.department || linkedAsset?.departmentName || department,
+      ownerRole,
+      assignedToName: displayName,
+      assignedToEmail: email,
+      loggedInUser: displayName,
+      assetId: linkedAsset?.id || prev.assetId || '',
+      assetTag: linkedAsset?.assetCode || linkedAsset?.assetTag || prev.assetTag || '',
+      ipAddress: cleanClientIp || prev.ipAddress || '',
+      osName: String(linkedAsset?.osName || osName).trim(),
+      osVersion: String(payload?.platform || prev.osVersion || browserName).trim(),
+      browserName,
+      screenResolution: String(payload?.screenResolution || prev.screenResolution || '').trim(),
+      timezone: String(payload?.timezone || prev.timezone || '').trim(),
+      manufacturer: String(linkedAsset?.manufacturer || prev.manufacturer || '').trim(),
+      model: String(linkedAsset?.model || prev.model || `${browserName} on ${osName}`).trim(),
+      serialNumber: String(linkedAsset?.serialNumber || prev.serialNumber || '').trim(),
+      processor: String(
+        linkedAsset?.processor ||
+          (payload?.hardwareConcurrency ? `${payload.hardwareConcurrency} Logical Cores` : '') ||
+          prev.processor ||
+          '',
+      ).trim(),
+      ramTotalGb:
+        assetRamNum ||
+        (payload?.deviceMemoryGb ? Number(payload.deviceMemoryGb) : null) ||
+        prev.ramTotalGb ||
+        null,
+      diskTotalGb: assetDiskNum || prev.diskTotalGb || null,
+      softwareInventory: Array.isArray(linkedAsset?.softwareInventory)
+        ? linkedAsset.softwareInventory
+        : prev.softwareInventory || [],
+      softwareCount:
+        linkedAsset?.softwareCount ??
+        (Array.isArray(linkedAsset?.softwareInventory)
+          ? linkedAsset.softwareInventory.length
+          : prev.softwareCount ?? 0),
+      agentVersion: 'Web-Login-1.0',
+      sessionOnline: true,
+      sessionLastSeenAt: now,
+      sessionOfflineAt: null,
+      lastProbeStatus: 'UP',
+      lastProbeError: null,
+      status: 'ONLINE' as RmmDeviceStatus,
+      statusReason: `Logged in via ${browserName} (${osName})`,
+      metrics,
+      lastSeenAt: now,
+      updatedAt: now,
+      createdAt: prev.createdAt || now,
+    };
+
+    const settings = await this.getSettings();
+    const computed = this.computeHeartbeatStatus(nextDevice, settings);
+    nextDevice.status = computed.status;
+    if (computed.reason && computed.reason !== 'Healthy') {
+      nextDevice.statusReason = computed.reason;
+    }
+
+    await this.firebaseService.doc(this.DEVICES_COL, id).set(nextDevice, { merge: true });
+    await this.resolveDeviceAlerts(id, ['OFFLINE', 'PROBE_DOWN']);
+
+    return {
+      ok: true,
+      mode: 'WEB_SESSION',
+      deviceId: id,
+      status: nextDevice.status,
+    };
+  }
+
+  async handleSessionOffline(
+    payload: { sessionUid?: string; reason?: string; triggerAlert?: boolean },
+    user: any,
+  ) {
+    const email = String(user?.email || '').trim().toLowerCase();
+    const sessionUid = String(payload?.sessionUid || '').trim();
+    const snap = await this.firebaseService.collection(this.DEVICES_COL).get();
+    const norm = (v?: string) => String(v || '').trim().toLowerCase();
+
+    const targetDocs = snap.docs.filter((d) => {
+      const data: any = d.data();
+      if (data.monitorType !== 'WEB_SESSION') return false;
+      if (sessionUid && data.sessionUid === sessionUid) return true;
+      if (!sessionUid && email && norm(data.assignedToEmail) === email) return true;
+      return false;
+    });
+
+    if (targetDocs.length === 0) {
+      return { ok: true, updated: 0 };
+    }
+
+    const now = new Date().toISOString();
+    const reason = String(payload?.reason || 'User signed out / session disconnected').trim();
+
+    for (const docSnap of targetDocs) {
+      const dev: any = { id: docSnap.id, ...(docSnap.data() as any) };
+      await docSnap.ref.set(
+        {
+          sessionOnline: false,
+          sessionOfflineAt: now,
+          lastProbeStatus: 'DOWN',
+          lastProbeError: reason,
+          status: 'OFFLINE',
+          statusReason: reason,
+          updatedAt: now,
+        },
+        { merge: true },
+      );
+
+      if (payload?.triggerAlert) {
+        await this.ensureAlert(
+          { ...dev, status: 'OFFLINE' },
+          'OFFLINE',
+          'CRITICAL',
+          `${dev.displayName || dev.hostname} went offline (${reason})`,
+        );
+      }
+    }
+
+    return { ok: true, updated: targetDocs.length };
   }
 
   // Public Spiceworks-style LAN Discovery Scanner push

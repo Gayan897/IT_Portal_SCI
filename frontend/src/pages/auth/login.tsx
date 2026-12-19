@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { Button } from '../../components/ui/button';
 import { api } from '../../lib/api';
+import { sendRmmSessionCheckin } from '../../lib/rmm-session';
 import { useAuthStore } from '../../stores/auth.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 
@@ -63,6 +64,7 @@ export function LoginPage() {
       }
 
       login(user, accessToken, refreshToken);
+      void sendRmmSessionCheckin();
       const targetPortal = resolvePortalForRole(user.role);
       openTab({
         id: 'dashboard',

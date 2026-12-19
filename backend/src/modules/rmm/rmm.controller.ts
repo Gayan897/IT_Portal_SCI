@@ -172,6 +172,42 @@ export class RmmController {
     return this.rmmService.clearDeviceErrors(id, user);
   }
 
+  @Post('session-checkin')
+  @ApiBearerAuth()
+  @Roles(
+    Role.EMPLOYEE,
+    Role.HOD,
+    Role.IT_ASSISTANT,
+    Role.IT_MANAGER,
+    Role.SYSTEM_ADMIN,
+  )
+  @ApiOperation({
+    summary:
+      'Zero-script RMM enrollment & heartbeat called automatically on successful portal login',
+  })
+  sessionCheckin(@Req() req: Request, @Body() body: any, @CurrentUser() user: any) {
+    const forwarded = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim();
+    const clientIp = forwarded || req.ip || '';
+    return this.rmmService.handleSessionCheckin(body, user, clientIp);
+  }
+
+  @Post('session-offline')
+  @ApiBearerAuth()
+  @Roles(
+    Role.EMPLOYEE,
+    Role.HOD,
+    Role.IT_ASSISTANT,
+    Role.IT_MANAGER,
+    Role.SYSTEM_ADMIN,
+  )
+  @ApiOperation({
+    summary:
+      'Mark the current user web-session RMM device offline immediately on logout or network disconnect',
+  })
+  sessionOffline(@Body() body: any, @CurrentUser() user: any) {
+    return this.rmmService.handleSessionOffline(body, user);
+  }
+
   @Post('report-error')
   @ApiBearerAuth()
   @Roles(

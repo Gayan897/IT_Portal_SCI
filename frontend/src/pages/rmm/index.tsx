@@ -1124,7 +1124,14 @@ export function RmmPage() {
                               <DevIcon className="w-4 h-4" />
                             </div>
                             <div className="min-w-0">
-                              <p className="font-bold text-slate-900 truncate">{d.displayName || d.hostname}</p>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <p className="font-bold text-slate-900 truncate">{d.displayName || d.hostname}</p>
+                                {d.monitorType === 'WEB_SESSION' && (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[9px] font-bold">
+                                    Auto-Login
+                                  </span>
+                                )}
+                              </div>
                               <p className="text-[11px] text-slate-500 font-mono truncate">
                                 {d.ipAddress || d.probeTarget || d.hostname}
                               </p>
@@ -1241,9 +1248,16 @@ export function RmmPage() {
                                   <DevIcon className="w-4 h-4" />
                                 </div>
                                 <div className="min-w-0">
-                                  <p className="font-bold text-slate-900 truncate max-w-[200px]">
-                                    {d.displayName || d.hostname}
-                                  </p>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <p className="font-bold text-slate-900 truncate max-w-[180px]">
+                                      {d.displayName || d.hostname}
+                                    </p>
+                                    {d.monitorType === 'WEB_SESSION' && (
+                                      <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[9px] font-bold">
+                                        Auto-Login
+                                      </span>
+                                    )}
+                                  </div>
                                   <p className="text-[10px] font-mono text-slate-500 truncate max-w-[210px]">
                                     {d.ipAddress || d.probeTarget || d.hostname}
                                     {d.metrics?.latencyMs ? ` • ${d.metrics.latencyMs}ms` : ''}
