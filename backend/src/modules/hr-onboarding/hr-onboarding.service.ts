@@ -438,8 +438,6 @@ export class HrOnboardingService {
     if (!name) throw new BadRequestException('Employee full name is required.');
     if (!company) throw new BadRequestException('Company is required.');
     if (!department) throw new BadRequestException('Department is required.');
-    if (!designation) throw new BadRequestException('Designation is required.');
-    if (!nic) throw new BadRequestException('NIC / Passport number is required.');
     if (!joinedDate) throw new BadRequestException('Joined date is required.');
 
     const dup = await this.checkDuplicate({
@@ -496,7 +494,7 @@ export class HrOnboardingService {
     // Notify Certifiers (Ruchini & Kavindu)
     await this.notifyStageUsers('CERTIFIER', {
       title: `Onboarding Needs Certification: ${name}`,
-      message: `${actor.name} entered ${name} (${company} • ${department} — ${designation}). Please verify and certify.`,
+      message: `${actor.name} entered ${name} (${company} • ${department}${designation ? ` — ${designation}` : ''}). Please verify and certify.`,
       type: 'HR_ONBOARDING_SUBMISSION',
       referenceId: id,
       referenceType: 'hr-onboarding',

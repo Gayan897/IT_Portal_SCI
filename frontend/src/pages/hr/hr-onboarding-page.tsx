@@ -758,11 +758,10 @@ export function HrOnboardingPage() {
 
                   <div>
                     <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                      NIC / Passport Number *
+                      NIC / Passport Number
                     </label>
                     <input
                       type="text"
-                      required
                       value={form.nic}
                       onChange={(e) => setForm((s) => ({ ...s, nic: e.target.value }))}
                       placeholder="e.g. 199912345678 or 921750757V"
@@ -798,11 +797,10 @@ export function HrOnboardingPage() {
 
                   <div>
                     <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                      Designation *
+                      Designation
                     </label>
                     <input
                       type="text"
-                      required
                       value={form.designation}
                       onChange={(e) => setForm((s) => ({ ...s, designation: e.target.value }))}
                       placeholder="e.g. Executive - Finance, Assistant Manager"
