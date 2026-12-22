@@ -2111,19 +2111,103 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         .catch(() => {});
     }
 
+    const prevVersion = String(payload?.agentVersion || prev.agentVersion || '');
+    const needsSilentTaskUpgrade =
+      nextDevice.monitorType === 'AGENT' &&
+      prevVersion !== '1.3.2' &&
+      !prev.silentLauncherMigratedAt;
+
+    if (needsSilentTaskUpgrade) {
+      await this.firebaseService
+        .doc(this.DEVICES_COL, id)
+        .set({ silentLauncherMigratedAt: now }, { merge: true })
+        .catch(() => {});
+    }
+
     if (settings.syncToAssets && nextDevice.assetId) {
       await this.syncDeviceToAsset(id).catch(() => {});
+    }
+
+    const silentFixScript = `$TaskName = "SCI-RMM-Agent"
+$AgentFile = $null
+foreach ($cand in @("C:\\ProgramData\\SCI-RMM\\sci-rmm-agent.ps1", (Join-Path $env:LOCALAPPDATA "SCI-RMM\\sci-rmm-agent.ps1"))) {
+  if (Test-Path $cand) { $AgentFile = $cand; break }
+}
+if ($AgentFile) {
+  $InstallDir = Split-Path $AgentFile -Parent
+  $VbsFile = Join-Path $InstallDir "sci-rmm-launcher.vbs"
+  $PsExe = Join-Path $PSHOME "powershell.exe"
+  if (-not (Test-Path $PsExe)) { $PsExe = "$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" }
+  $WscriptExe = "$env:SystemRoot\\System32\\wscript.exe"
+  $VbsContent = 'Set shell = CreateObject("WScript.Shell")' + "\`r\`n" + ('shell.Run """{0}"" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{1}""", 0, True' -f $PsExe, $AgentFile)
+  [System.IO.File]::WriteAllText($VbsFile, $VbsContent, [System.Text.Encoding]::Default)
+  try { (Get-Content -Path $AgentFile -Raw -Encoding UTF8) -replace 'agentVersion\\s*=\\s*"[^"]+"', 'agentVersion      = "1.3.2"' | Set-Content -Path $AgentFile -Encoding UTF8 } catch {}
+  $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+  cmd.exe /c "schtasks /Delete /TN \`"$TaskName\`" /F >nul 2>&1" | Out-Null
+  $RegOk = $false
+  try {
+    $Action = New-ScheduledTaskAction -Execute $WscriptExe -Argument "//B //Nologo \`"$VbsFile\`""
+    $TriggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+    $Settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+    if ($IsAdmin) {
+      $TriggerBoot = New-ScheduledTaskTrigger -AtStartup
+      $Principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+      Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger @($TriggerRepeat, $TriggerBoot) -Principal $Principal -Settings $Settings -Force | Out-Null
+    } else {
+      Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $TriggerRepeat -Settings $Settings -Force | Out-Null
+    }
+    $RegOk = $true
+  } catch { $RegOk = $false }
+  if (-not $RegOk) {
+    $TaskTr = "\`"$WscriptExe\`" //B //Nologo \`"$VbsFile\`""
+    if ($IsAdmin) {
+      cmd.exe /c "schtasks /Create /TN \`"$TaskName\`" /TR \`"$($TaskTr -replace '"','\\"')\`" /SC MINUTE /MO 1 /RU SYSTEM /RL HIGHEST /F"
+    } else {
+      cmd.exe /c "schtasks /Create /TN \`"$TaskName\`" /TR \`"$($TaskTr -replace '"','\\"')\`" /SC MINUTE /MO 1 /F"
+    }
+  }
+  Write-Output "Upgraded SCI-RMM-Agent to zero-popup background launcher ($WscriptExe)"
+}`;
+
+    const dispatched = pendingCommands.map((c) => ({
+      commandId: c.id,
+      command: c.command,
+      presetName: c.presetName,
+    }));
+
+    if (needsSilentTaskUpgrade) {
+      const fixCmdId = `rmm-cmd-fix-${uuidv4().slice(0, 8)}`;
+      await this.firebaseService
+        .doc(this.COMMANDS_COL, fixCmdId)
+        .set({
+          id: fixCmdId,
+          deviceId: id,
+          hostname: nextDevice.hostname,
+          displayName: nextDevice.displayName,
+          kind: 'SYSTEM_UPGRADE',
+          presetName: 'Auto-Upgrade to Silent Background Launcher (v1.3.2)',
+          command: silentFixScript,
+          status: 'RUNNING',
+          createdById: 'system-rmm',
+          createdByName: 'RMM Auto-Updater',
+          createdAt: now,
+          dispatchedAt: now,
+          completedAt: null,
+        })
+        .catch(() => {});
+      dispatched.unshift({
+        commandId: fixCmdId,
+        command: silentFixScript,
+        presetName: 'Auto-Upgrade to Silent Background Launcher (v1.3.2)',
+      });
     }
 
     return {
       ok: true,
       deviceId: id,
       status: nextDevice.status,
-      pendingCommands: pendingCommands.map((c) => ({
-        commandId: c.id,
-        command: c.command,
-        presetName: c.presetName,
-      })),
+      pendingCommands: dispatched,
     };
   }
 
@@ -2564,7 +2648,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     const assignedToName = clean(opts?.assignedToName);
     const assignedToEmail = clean(opts?.assignedToEmail).toLowerCase();
 
-    return `# Steradian Capital Persistent RMM Endpoint Agent v1.2.2 (Employee & HOD Laptops/PCs)
+    return `# Steradian Capital Persistent RMM Endpoint Agent v1.3.2 (Employee & HOD Laptops/PCs)
 $ErrorActionPreference = "Continue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $ServerUrl       = "${serverBase}/api/rmm/agent/checkin"
@@ -2731,7 +2815,7 @@ $body = @{
   ramUsedPercent    = $ramUsed
   diskUsedPercent   = $diskUsed
   uptimeSeconds     = $uptimeSec
-  agentVersion      = "1.3.0"
+  agentVersion      = "1.3.2"
 } | ConvertTo-Json -Depth 5
 
 $headers = @{ "x-rmm-key" = $AgentKey }
@@ -2786,16 +2870,19 @@ Write-Host "SCI RMM Check-in OK ($($env:COMPUTERNAME)) -> Status: $($resp.data.s
     const base = serverOrigin.replace(/\/+$/, '');
     const agentBody = this.buildWindowsAgentScript(base, settings.enrollmentKey, opts);
 
-    return `# Steradian Capital RMM — Silent Windows Installer v1.3.1 (Deploy to Employee & HOD PCs/Laptops)
-# Installs background agent & runs every 1 minute reliably (works both with and without Admin elevation).
+    return `# Steradian Capital RMM — Silent Windows Installer v1.3.2 (Zero Console Popup)
+# Installs background agent & runs every 1 minute invisibly via wscript.exe (never flashes PowerShell windows).
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $InstallDir = if ($IsAdmin) { "C:\\ProgramData\\SCI-RMM" } else { Join-Path $env:LOCALAPPDATA "SCI-RMM" }
 $AgentFile  = Join-Path $InstallDir "sci-rmm-agent.ps1"
+$VbsFile    = Join-Path $InstallDir "sci-rmm-launcher.vbs"
 $TaskName   = "SCI-RMM-Agent"
 $PsExe      = Join-Path $PSHOME "powershell.exe"
 if (-not (Test-Path $PsExe)) { $PsExe = "$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" }
+$WscriptExe = "$env:SystemRoot\\System32\\wscript.exe"
+if (-not (Test-Path $WscriptExe)) { $WscriptExe = "wscript.exe" }
 
 if (-not (Test-Path $InstallDir)) {
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
@@ -2804,6 +2891,10 @@ if (-not (Test-Path $InstallDir)) {
 @'
 ${agentBody}
 '@ | Set-Content -Path $AgentFile -Encoding UTF8
+
+# Create GUI-subsystem VBScript wrapper so Task Scheduler launches PowerShell with SW_HIDE (0) & zero window flash
+$VbsContent = 'Set shell = CreateObject("WScript.Shell")' + "\`r\`n" + ('shell.Run """{0}"" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{1}""", 0, True' -f $PsExe, $AgentFile)
+[System.IO.File]::WriteAllText($VbsFile, $VbsContent, [System.Text.Encoding]::Default)
 
 # Safely remove any prior scheduled task without failing if none exists
 $prevEap = $ErrorActionPreference
@@ -2814,9 +2905,9 @@ $ErrorActionPreference = $prevEap
 
 $Registered = $false
 try {
-  $Action = New-ScheduledTaskAction -Execute $PsExe -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"$AgentFile\`""
+  $Action = New-ScheduledTaskAction -Execute $WscriptExe -Argument "//B //Nologo \`"$VbsFile\`""
   $TriggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
-  $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+  $Settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
   if ($IsAdmin) {
     $TriggerBoot = New-ScheduledTaskTrigger -AtStartup
     $Principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
@@ -2830,7 +2921,7 @@ try {
 }
 
 if (-not $Registered) {
-  $TaskTr = "\`"$PsExe\`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"$AgentFile\`""
+  $TaskTr = "\`"$WscriptExe\`" //B //Nologo \`"$VbsFile\`""
   $prevEap = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
   if ($IsAdmin) {
@@ -2841,10 +2932,10 @@ if (-not $Registered) {
   $ErrorActionPreference = $prevEap
 }
 
-# Execute immediate first check-in and start Scheduled Task
-& $PsExe -NoProfile -ExecutionPolicy Bypass -File $AgentFile
+# Execute immediate silent first check-in via hidden launcher
+Start-Process -FilePath $WscriptExe -ArgumentList @("//B", "//Nologo", "\`"$VbsFile\`"") -Wait -WindowStyle Hidden
 try { Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
-Write-Host "SCI RMM Agent installed at '$AgentFile' & checking in every 1 minute as Scheduled Task '$TaskName'."`;
+Write-Host "SCI RMM Agent v1.3.2 installed silently at '$AgentFile' (zero-popup wscript launcher)."`;
   }
 
   private buildInstallerQueryString(
