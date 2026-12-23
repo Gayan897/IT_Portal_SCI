@@ -172,6 +172,79 @@ export class RmmController {
     return this.rmmService.clearDeviceErrors(id, user);
   }
 
+  @Post('devices/:id/troubleshoot')
+  @ApiBearerAuth()
+  @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT)
+  @ApiOperation({ summary: 'Run a remote RDC / network / service troubleshooting preset on an endpoint' })
+  runTroubleshoot(
+    @Param('id') id: string,
+    @Body() body: { action: string },
+    @CurrentUser() user: any,
+  ) {
+    return this.rmmService.queueTroubleshootAction(id, body?.action, user);
+  }
+
+  @Post('devices/:id/request-remote-session')
+  @ApiBearerAuth()
+  @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT)
+  @ApiOperation({ summary: 'Notify a logged-in Employee/HOD to start Remote Troubleshooting (Screen Share / Quick Assist)' })
+  requestRemoteSession(
+    @Param('id') id: string,
+    @Body() body: { mode?: 'SCREEN_SHARE' | 'QUICK_ASSIST' | 'INSTALL_AGENT'; note?: string },
+    @CurrentUser() user: any,
+  ) {
+    return this.rmmService.requestRemoteSession(id, body, user);
+  }
+
+  @Post('devices/:id/screen-snapshot')
+  @ApiBearerAuth()
+  @Roles(
+    Role.EMPLOYEE,
+    Role.HOD,
+    Role.IT_ASSISTANT,
+    Role.IT_MANAGER,
+    Role.SYSTEM_ADMIN,
+  )
+  @ApiOperation({ summary: 'Upload a compressed browser troubleshooting screen snapshot from the logged-in user PC' })
+  uploadScreenSnapshot(
+    @Param('id') id: string,
+    @Body() body: { imageDataUrl?: string; source?: string; note?: string },
+    @CurrentUser() user: any,
+  ) {
+    const actor =
+      user?.displayName ||
+      `${user?.firstName || ''} ${user?.lastName || ''}`.trim() ||
+      user?.email ||
+      'Portal User';
+    return this.rmmService.saveDeviceScreenshot(id, body, actor);
+  }
+
+  @Get('devices/:id/screen-snapshot')
+  @ApiBearerAuth()
+  @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT)
+  @ApiOperation({ summary: 'Fetch the latest remote troubleshooting screen snapshot for a device' })
+  getScreenSnapshot(@Param('id') id: string) {
+    return this.rmmService.getDeviceScreenshot(id);
+  }
+
+  @Get('devices/:id/rdp-file')
+  @ApiBearerAuth()
+  @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT)
+  @ApiOperation({ summary: 'Download a ready-to-launch Windows Remote Desktop (.rdp) file for the device' })
+  async downloadRdpFile(
+    @Param('id') id: string,
+    @Query('host') hostOverride: string | undefined,
+    @Res() res: Response,
+  ) {
+    const { filename, content } = await this.rmmService.generateRdpFile(
+      id,
+      hostOverride,
+    );
+    res.setHeader('Content-Type', 'application/x-rdp; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.send(content);
+  }
+
   @Post('session-checkin')
   @ApiBearerAuth()
   @Roles(

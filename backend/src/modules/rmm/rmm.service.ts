@@ -164,12 +164,81 @@ Write-Output ""
 Write-Output "=== TOP MEMORY PROCESSES ==="
 ($topProcs | Format-Table -AutoSize | Out-String).Trim() | Write-Output`;
 
+const TROUBLESHOOT_SCRIPTS: Record<
+  string,
+  { title: string; description: string; command: string }
+> = {
+  ENABLE_RDP: {
+    title: 'Enable Windows Remote Desktop (RDC) & Firewall Rule',
+    description:
+      'Enables Terminal Services RDP connections, configures firewall rules for TCP/UDP 3389, starts TermService, and reports reachable IPs.',
+    command: `Set-ItemProperty -Path 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' -Name "fDenyTSConnections" -Value 0
+try { Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue } catch {}
+try { netsh advfirewall firewall set rule group="remote desktop" new enable=Yes | Out-Null } catch {}
+try { Set-Service -Name TermService -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service -Name TermService -ErrorAction SilentlyContinue } catch {}
+$rdp = (Get-ItemProperty -Path 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' -Name fDenyTSConnections).fDenyTSConnections
+$ips = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | Select-Object -ExpandProperty IPAddress) -join ', '
+$portOk = [bool](Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue)
+Write-Output "RDP Enabled (fDenyTSConnections=$rdp) | Listening on 3389: $portOk | Host: $env:COMPUTERNAME | IPs: $ips"`,
+  },
+  NETWORK_DIAGNOSTICS: {
+    title: 'Network, DNS, Gateway & RDP Port 3389 Diagnostics',
+    description:
+      'Inspects IPv4 configuration, default gateway reachability, DNS resolution, active VPN adapters, and port 3389 status.',
+    command: `Write-Output "=== ACTIVE IPv4 ADAPTERS ==="
+(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' } | Select-Object InterfaceAlias,IPAddress,PrefixLength | Format-Table -AutoSize | Out-String).Trim() | Write-Output
+Write-Output ""
+Write-Output "=== DEFAULT GATEWAY & PING TEST ==="
+$gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop
+if ($gw) {
+  $pingGw = Test-Connection -ComputerName $gw -Count 2 -Quiet -ErrorAction SilentlyContinue
+  Write-Output "Gateway: $gw | Reachable: $pingGw"
+} else { Write-Output "No default gateway detected." }
+$pingExt = Test-Connection -ComputerName 8.8.8.8 -Count 1 -Quiet -ErrorAction SilentlyContinue
+Write-Output "Internet Ping (8.8.8.8): $pingExt"
+$rdpListen = [bool](Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue)
+Write-Output "RDP Port 3389 Listening: $rdpListen"`,
+  },
+  SERVICE_AND_EVENT_CHECK: {
+    title: 'Stopped Auto-Start Services & Recent Error Check',
+    description:
+      'Finds automatic Windows services that are unexpectedly stopped and lists the last 5 System/Application errors.',
+    command: `Write-Output "=== STOPPED AUTOMATIC SERVICES ==="
+$stopped = Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State<>'Running'" -ErrorAction SilentlyContinue | Select-Object -First 15 Name,DisplayName,State
+if ($stopped) { ($stopped | Format-Table -AutoSize | Out-String).Trim() | Write-Output } else { Write-Output "All automatic services are running." }
+Write-Output ""
+Write-Output "=== LAST 5 SYSTEM/APP ERRORS ==="
+(Get-WinEvent -FilterHashtable @{ LogName='System','Application'; Level=1,2 } -MaxEvents 5 -ErrorAction SilentlyContinue | Select-Object TimeCreated,Id,ProviderName,@{N='Msg';E={("$($_.Message)" -replace '\s+',' ').Substring(0,[Math]::Min(110,"$($_.Message)".Length))}} | Format-Table -AutoSize | Out-String).Trim() | Write-Output`,
+  },
+  FLUSH_DNS_AND_RENEW: {
+    title: 'Flush DNS Cache & Refresh Network Registration',
+    description:
+      'Clears stale Windows DNS resolver cache and re-registers DNS without interrupting active VPN or user sessions.',
+    command: `ipconfig /flushdns | Write-Output
+try { Clear-DnsClientCache -ErrorAction SilentlyContinue } catch {}
+ipconfig /registerdns | Write-Output
+Write-Output "DNS cache flushed & host registration triggered on $env:COMPUTERNAME."`,
+  },
+  LAUNCH_QUICK_ASSIST: {
+    title: 'Launch Windows Quick Assist Remote Control Prompt',
+    description:
+      'Opens Windows Quick Assist inside the user session via tray helper so the employee can share their 6-digit security code with IT Support.',
+    command: `$flag = "C:\\ProgramData\\SCI-RMM\\open-quick-assist.flag"
+$usrDir = Join-Path $env:LOCALAPPDATA "SCI-RMM"
+if (Test-Path "C:\\ProgramData\\SCI-RMM") { New-Item -Path $flag -ItemType File -Force | Out-Null }
+if (Test-Path $usrDir) { New-Item -Path (Join-Path $usrDir "open-quick-assist.flag") -ItemType File -Force | Out-Null }
+try { Start-Process "ms-quick-assist:" -ErrorAction SilentlyContinue } catch {}
+Write-Output "Quick Assist launch requested on $env:COMPUTERNAME."`,
+  },
+};
+
 @Injectable()
 export class RmmService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(RmmService.name);
   private readonly DEVICES_COL = 'rmm_devices';
   private readonly ALERTS_COL = 'rmm_alerts';
   private readonly COMMANDS_COL = 'rmm_commands';
+  private readonly SCREENSHOTS_COL = 'rmm_screenshots';
   private readonly SETTINGS_DOC = 'rmm_settings';
 
   private monitorInterval: NodeJS.Timeout | null = null;
@@ -937,6 +1006,221 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     );
     const updated = await ref.get();
     return { id: updated.id, ...(updated.data() as any) };
+  }
+
+  async queueTroubleshootAction(
+    deviceId: string,
+    presetKeyRaw: string,
+    user: any,
+  ) {
+    const devSnap = await this.firebaseService.doc(this.DEVICES_COL, deviceId).get();
+    if (!devSnap.exists) throw new NotFoundException('Monitored device not found');
+
+    const key = String(presetKeyRaw || '').trim().toUpperCase();
+    const tpl = TROUBLESHOOT_SCRIPTS[key];
+    if (!tpl) {
+      throw new BadRequestException(`Unknown troubleshoot action: ${presetKeyRaw}`);
+    }
+
+    const dev: any = { id: devSnap.id, ...(devSnap.data() as any) };
+    if (dev.monitorType !== 'AGENT') {
+      if (key === 'LAUNCH_QUICK_ASSIST') {
+        return this.requestRemoteSession(
+          deviceId,
+          { mode: 'QUICK_ASSIST', note: 'IT Support asked you to open Windows Quick Assist.' },
+          user,
+        );
+      }
+      throw new BadRequestException(
+        'PowerShell troubleshooting requires the Windows RMM Agent. Use "Request Remote Support / Screen Share" for auto-login browser sessions.',
+      );
+    }
+
+    return this.queueCommand(
+      deviceId,
+      {
+        command: tpl.command,
+        presetName: tpl.title,
+        kind: 'TROUBLESHOOT',
+      },
+      user,
+    );
+  }
+
+  async requestRemoteSession(
+    deviceId: string,
+    body: { mode?: 'SCREEN_SHARE' | 'QUICK_ASSIST' | 'INSTALL_AGENT'; note?: string },
+    user: any,
+  ) {
+    const devSnap = await this.firebaseService.doc(this.DEVICES_COL, deviceId).get();
+    if (!devSnap.exists) throw new NotFoundException('Monitored device not found');
+
+    const dev: any = { id: devSnap.id, ...(devSnap.data() as any) };
+    const mode = body?.mode || 'SCREEN_SHARE';
+    const actorName = user?.displayName || user?.email || 'IT Support';
+    const targetEmail = String(dev.assignedToEmail || '').trim().toLowerCase();
+    const now = new Date().toISOString();
+
+    let targetUserId = '';
+    if (targetEmail) {
+      const usersSnap = await this.firebaseService.collection('users').get();
+      const matched = usersSnap.docs.find(
+        (u) => String(u.data()?.email || '').trim().toLowerCase() === targetEmail,
+      );
+      if (matched) targetUserId = matched.id;
+    }
+
+    if (dev.monitorType === 'AGENT' && mode === 'QUICK_ASSIST') {
+      await this.queueCommand(
+        deviceId,
+        {
+          command: TROUBLESHOOT_SCRIPTS.LAUNCH_QUICK_ASSIST.command,
+          presetName: TROUBLESHOOT_SCRIPTS.LAUNCH_QUICK_ASSIST.title,
+          kind: 'TROUBLESHOOT',
+        },
+        user,
+      );
+    }
+
+    if (targetUserId) {
+      const title =
+        mode === 'QUICK_ASSIST'
+          ? `Remote Control Request (Quick Assist) — ${actorName}`
+          : mode === 'INSTALL_AGENT'
+          ? `IT RMM Agent Setup Requested — ${actorName}`
+          : `Remote Troubleshooting (Screen Share) — ${actorName}`;
+
+      const message =
+        body?.note?.trim() ||
+        `${actorName} is ready to troubleshoot ${dev.displayName || dev.hostname}. Click to share screen or launch Windows Quick Assist.`;
+
+      await this.notificationsService.sendNotification({
+        userId: targetUserId,
+        title,
+        message,
+        type: 'RMM_REMOTE_SESSION_REQUEST',
+        referenceId: deviceId,
+        referenceType: mode,
+      });
+    }
+
+    await devSnap.ref.set(
+      {
+        lastRemoteSessionRequestedAt: now,
+        lastRemoteSessionMode: mode,
+        lastRemoteSessionBy: actorName,
+      },
+      { merge: true },
+    );
+
+    return {
+      ok: true,
+      notifiedUser: Boolean(targetUserId),
+      mode,
+      deviceId,
+    };
+  }
+
+  async saveDeviceScreenshot(
+    deviceId: string,
+    body: { imageDataUrl?: string; source?: string; note?: string },
+    actorName = 'Portal User',
+  ) {
+    const devSnap = await this.firebaseService.doc(this.DEVICES_COL, deviceId).get();
+    if (!devSnap.exists) throw new NotFoundException('Monitored device not found');
+
+    const imageDataUrl = String(body?.imageDataUrl || '').trim();
+    if (!imageDataUrl.startsWith('data:image/')) {
+      throw new BadRequestException('Invalid screenshot image payload');
+    }
+    if (imageDataUrl.length > 900_000) {
+      throw new BadRequestException('Screenshot image exceeds 900KB limit');
+    }
+
+    const now = new Date().toISOString();
+    const record = {
+      deviceId,
+      imageDataUrl,
+      source: String(body?.source || 'BROWSER_SHARE').trim(),
+      note: String(body?.note || '').trim(),
+      capturedBy: actorName,
+      capturedAt: now,
+    };
+
+    await this.firebaseService.doc(this.SCREENSHOTS_COL, deviceId).set(record);
+    await devSnap.ref.set({ lastScreenshotAt: now, updatedAt: now }, { merge: true });
+
+    await this.notificationsService
+      .notifyRoles([Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT], {
+        title: `Remote Screen Snapshot Received: ${devSnap.data()?.displayName || deviceId}`,
+        message: `${actorName} shared a troubleshooting screen capture. Open RMM & Network Monitor -> RDC & Troubleshoot to view.`,
+        type: 'RMM_ALERT',
+        referenceId: deviceId,
+        referenceType: 'rmm',
+      })
+      .catch(() => {});
+
+    return { ok: true, capturedAt: now };
+  }
+
+  async getDeviceScreenshot(deviceId: string) {
+    const snap = await this.firebaseService.doc(this.SCREENSHOTS_COL, deviceId).get();
+    if (!snap.exists) {
+      return { deviceId, imageDataUrl: null, capturedAt: null };
+    }
+    return snap.data();
+  }
+
+  async generateRdpFile(deviceId: string, hostOverride?: string) {
+    const snap = await this.firebaseService.doc(this.DEVICES_COL, deviceId).get();
+    if (!snap.exists) throw new NotFoundException('Monitored device not found');
+
+    const dev: any = snap.data();
+    const preferredIp =
+      String(hostOverride || '').trim() ||
+      (Array.isArray(dev.rdpInfo?.allIps) && dev.rdpInfo.allIps[0]) ||
+      dev.ipAddress ||
+      dev.hostname ||
+      dev.displayName;
+
+    if (!preferredIp) {
+      throw new BadRequestException('No IP address or hostname recorded for this device yet.');
+    }
+
+    const port = Number(dev.rdpInfo?.rdpPort || 3389);
+    const fullAddress = port && port !== 3389 ? `${preferredIp}:${port}` : preferredIp;
+    const rawUser = String(dev.loggedInUser || '').trim();
+    const safeFileHost = String(dev.hostname || dev.displayName || 'remote-pc')
+      .replace(/[^a-zA-Z0-9._-]/g, '_');
+
+    const lines = [
+      `full address:s:${fullAddress}`,
+      `prompt for credentials:i:1`,
+      `administrative session:i:0`,
+      `screen mode id:i:2`,
+      `use multimon:i:0`,
+      `desktopwidth:i:1600`,
+      `desktopheight:i:900`,
+      `session bpp:i:32`,
+      `compression:i:1`,
+      `keyboardhook:i:2`,
+      `audiocapturemode:i:0`,
+      `videoplaybackmode:i:1`,
+      `connection type:i:7`,
+      `networkautodetect:i:1`,
+      `bandwidthautodetect:i:1`,
+      `displayconnectionbar:i:1`,
+      `enablecredsspsupport:i:1`,
+      `authentication level:i:2`,
+      `smart sizing:i:1`,
+      ...(rawUser ? [`username:s:${rawUser}`] : []),
+    ];
+
+    return {
+      filename: `${safeFileHost}.rdp`,
+      content: lines.join('\r\n') + '\r\n',
+      fullAddress,
+    };
   }
 
   async resolveAlert(id: string, user: any) {
@@ -1972,6 +2256,17 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         freshErrors.length > 0
           ? `[${freshErrors[0].code}] ${freshErrors[0].message}`
           : prev.lastErrorMessage || '',
+      rdpInfo: payload?.rdpInfo
+        ? {
+            rdpEnabled: Boolean(payload.rdpInfo.rdpEnabled),
+            rdpPort: Number(payload.rdpInfo.rdpPort || 3389),
+            rdpListening: Boolean(payload.rdpInfo.rdpListening),
+            allIps: Array.isArray(payload.rdpInfo.allIps)
+              ? payload.rdpInfo.allIps.map((x: any) => String(x)).slice(0, 8)
+              : [],
+            trayActive: Boolean(payload.rdpInfo.trayActive),
+          }
+        : prev.rdpInfo || null,
       agentVersion: String(payload?.agentVersion || prev.agentVersion || '1.1.0'),
       metrics,
       lastSeenAt: now,
@@ -2114,13 +2409,13 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     const prevVersion = String(payload?.agentVersion || prev.agentVersion || '');
     const needsSilentTaskUpgrade =
       nextDevice.monitorType === 'AGENT' &&
-      prevVersion !== '1.3.2' &&
-      !prev.silentLauncherMigratedAt;
+      prevVersion !== '1.4.0' &&
+      !prev.trayMigratedV140At;
 
     if (needsSilentTaskUpgrade) {
       await this.firebaseService
         .doc(this.DEVICES_COL, id)
-        .set({ silentLauncherMigratedAt: now }, { merge: true })
+        .set({ silentLauncherMigratedAt: now, trayMigratedV140At: now }, { merge: true })
         .catch(() => {});
     }
 
@@ -2128,6 +2423,13 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       await this.syncDeviceToAsset(id).catch(() => {});
     }
 
+    const trayOrigin = String(
+      payload?.portalOrigin ||
+        prev.portalOrigin ||
+        process.env.PUBLIC_PORTAL_URL ||
+        'https://itportalsci-production.up.railway.app',
+    );
+    const trayScript = this.buildWindowsTrayScript(trayOrigin);
     const silentFixScript = `$TaskName = "SCI-RMM-Agent"
 $AgentFile = $null
 foreach ($cand in @("C:\\ProgramData\\SCI-RMM\\sci-rmm-agent.ps1", (Join-Path $env:LOCALAPPDATA "SCI-RMM\\sci-rmm-agent.ps1"))) {
@@ -2136,12 +2438,24 @@ foreach ($cand in @("C:\\ProgramData\\SCI-RMM\\sci-rmm-agent.ps1", (Join-Path $e
 if ($AgentFile) {
   $InstallDir = Split-Path $AgentFile -Parent
   $VbsFile = Join-Path $InstallDir "sci-rmm-launcher.vbs"
+  $TrayFile = Join-Path $InstallDir "sci-rmm-tray.ps1"
+  $TrayVbsFile = Join-Path $InstallDir "sci-rmm-tray-launcher.vbs"
   $PsExe = Join-Path $PSHOME "powershell.exe"
   if (-not (Test-Path $PsExe)) { $PsExe = "$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" }
   $WscriptExe = "$env:SystemRoot\\System32\\wscript.exe"
   $VbsContent = 'Set shell = CreateObject("WScript.Shell")' + "\`r\`n" + ('shell.Run """{0}"" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{1}""", 0, True' -f $PsExe, $AgentFile)
   [System.IO.File]::WriteAllText($VbsFile, $VbsContent, [System.Text.Encoding]::Default)
-  try { (Get-Content -Path $AgentFile -Raw -Encoding UTF8) -replace 'agentVersion\\s*=\\s*"[^"]+"', 'agentVersion      = "1.3.2"' | Set-Content -Path $AgentFile -Encoding UTF8 } catch {}
+  try {
+    $TrayB64 = "${Buffer.from(trayScript, 'utf8').toString('base64')}"
+    $TrayDecoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($TrayB64))
+    [System.IO.File]::WriteAllText($TrayFile, $TrayDecoded, [System.Text.Encoding]::UTF8)
+    $TrayVbs = 'Set shell = CreateObject("WScript.Shell")' + "\`r\`n" + ('shell.Run """{0}"" -STA -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{1}""", 0, False' -f $PsExe, $TrayFile)
+    [System.IO.File]::WriteAllText($TrayVbsFile, $TrayVbs, [System.Text.Encoding]::Default)
+    $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $runPath = if ($IsAdmin) { "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" } else { "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" }
+    Set-ItemProperty -Path $runPath -Name "SCI-RMM-Tray" -Value ('"{0}" //B //Nologo "{1}"' -f $WscriptExe, $TrayVbsFile) -ErrorAction SilentlyContinue
+  } catch {}
+  try { (Get-Content -Path $AgentFile -Raw -Encoding UTF8) -replace 'agentVersion\\s*=\\s*"[^"]+"', 'agentVersion      = "1.4.0"' | Set-Content -Path $AgentFile -Encoding UTF8 } catch {}
   $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
   try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
   cmd.exe /c "schtasks /Delete /TN \`"$TaskName\`" /F >nul 2>&1" | Out-Null
@@ -2167,7 +2481,7 @@ if ($AgentFile) {
       cmd.exe /c "schtasks /Create /TN \`"$TaskName\`" /TR \`"$($TaskTr -replace '"','\\"')\`" /SC MINUTE /MO 1 /F"
     }
   }
-  Write-Output "Upgraded SCI-RMM-Agent to zero-popup background launcher ($WscriptExe)"
+  Write-Output "Upgraded SCI-RMM-Agent to v1.4.0 (zero-popup wscript launcher + hidden taskbar tray)."
 }`;
 
     const dispatched = pendingCommands.map((c) => ({
@@ -2630,6 +2944,208 @@ if ($AgentFile) {
     return { ok: true, processed: updated };
   }
 
+  private buildWindowsTrayScript(serverOrigin: string): string {
+    const cleanOrigin = serverOrigin.replace(/\/+$/, '').replace(/["`$]/g, '');
+    return `# Steradian Capital RMM — Windows Hidden Taskbar System Tray Monitor v1.4.0
+$ErrorActionPreference = "SilentlyContinue"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$mutexName = "Local\\SCI_RMM_TRAY_" + ($env:USERNAME -replace '[^a-zA-Z0-9_]', '_')
+$createdNew = $false
+$script:TrayMutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
+if (-not $createdNew) { exit 0 }
+
+$ScriptDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
+$PortalUrl   = "${cleanOrigin}"
+$WscriptExe  = "$env:SystemRoot\\System32\\wscript.exe"
+if (-not (Test-Path $WscriptExe)) { $WscriptExe = "wscript.exe" }
+
+function New-StatusIcon([System.Drawing.Color]$fillColor) {
+  $bmp = New-Object System.Drawing.Bitmap(16, 16)
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+  $g.Clear([System.Drawing.Color]::Transparent)
+  $bgBrush = New-Object System.Drawing.SolidBrush($fillColor)
+  $g.FillEllipse($bgBrush, 1, 1, 14, 14)
+  $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::White, 1.5)
+  $g.DrawEllipse($pen, 1, 1, 13, 13)
+  $font = New-Object System.Drawing.Font("Segoe UI", 7, [System.Drawing.FontStyle]::Bold)
+  $txtBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+  $g.DrawString("R", $font, $txtBrush, 3, 2)
+  $hIcon = $bmp.GetHicon()
+  $icon = [System.Drawing.Icon]::FromHandle($hIcon)
+  $g.Dispose(); $bgBrush.Dispose(); $pen.Dispose(); $font.Dispose(); $txtBrush.Dispose(); $bmp.Dispose()
+  return $icon
+}
+
+$script:Icons = @{
+  ONLINE   = New-StatusIcon ([System.Drawing.Color]::FromArgb(16, 185, 129))
+  WARNING  = New-StatusIcon ([System.Drawing.Color]::FromArgb(245, 158, 11))
+  CRITICAL = New-StatusIcon ([System.Drawing.Color]::FromArgb(225, 29, 72))
+  OFFLINE  = New-StatusIcon ([System.Drawing.Color]::FromArgb(100, 116, 139))
+}
+
+function Get-LatestRmmStatus {
+  $candidates = @(
+    "C:\\ProgramData\\SCI-RMM\\status.json",
+    (Join-Path $env:LOCALAPPDATA "SCI-RMM\\status.json"),
+    (Join-Path $ScriptDir "status.json")
+  ) | Select-Object -Unique
+  $bestFile = $null
+  foreach ($c in $candidates) {
+    if (Test-Path $c) {
+      $f = Get-Item $c
+      if (-not $bestFile -or $f.LastWriteTime -gt $bestFile.LastWriteTime) { $bestFile = $f }
+    }
+  }
+  if ($bestFile) {
+    try { return (Get-Content $bestFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json) } catch {}
+  }
+  return $null
+}
+
+function Find-AgentLauncher {
+  foreach ($p in @(
+    "C:\\ProgramData\\SCI-RMM\\sci-rmm-launcher.vbs",
+    (Join-Path $env:LOCALAPPDATA "SCI-RMM\\sci-rmm-launcher.vbs"),
+    (Join-Path $ScriptDir "sci-rmm-launcher.vbs")
+  )) {
+    if (Test-Path $p) { return $p }
+  }
+  return $null
+}
+
+$notify = New-Object System.Windows.Forms.NotifyIcon
+$notify.Icon = $script:Icons.OFFLINE
+$notify.Text = "SCI RMM Agent: Starting..."
+$notify.Visible = $true
+
+$menu = New-Object System.Windows.Forms.ContextMenuStrip
+$miTitle = New-Object System.Windows.Forms.ToolStripMenuItem("SCI RMM Monitor (Checking...)")
+$miTitle.Enabled = $false
+$miMetrics = New-Object System.Windows.Forms.ToolStripMenuItem("CPU: -- | RAM: -- | Disk Free: --")
+$miMetrics.Enabled = $false
+$miSyncTime = New-Object System.Windows.Forms.ToolStripMenuItem("Last Check-in: Pending")
+$miSyncTime.Enabled = $false
+
+$miSyncNow = New-Object System.Windows.Forms.ToolStripMenuItem("Check In & Sync Now")
+$miDetails = New-Object System.Windows.Forms.ToolStripMenuItem("View RMM Health & Diagnostics")
+$miQuickAssist = New-Object System.Windows.Forms.ToolStripMenuItem("Start Quick Assist (Remote Support / RDC)")
+$miPortal = New-Object System.Windows.Forms.ToolStripMenuItem("Open SCI IT Portal")
+$miExit = New-Object System.Windows.Forms.ToolStripMenuItem("Hide Tray Monitor")
+
+$menu.Items.AddRange(@(
+  $miTitle,
+  $miMetrics,
+  $miSyncTime,
+  (New-Object System.Windows.Forms.ToolStripSeparator),
+  $miSyncNow,
+  $miDetails,
+  $miQuickAssist,
+  $miPortal,
+  (New-Object System.Windows.Forms.ToolStripSeparator),
+  $miExit
+))
+$notify.ContextMenuStrip = $menu
+
+function Update-TrayState {
+  $st = Get-LatestRmmStatus
+  if ($st) {
+    $statName = if ($st.status) { "$($st.status)".ToUpper() } else { "ONLINE" }
+    if ($script:Icons.ContainsKey($statName)) { $notify.Icon = $script:Icons[$statName] } else { $notify.Icon = $script:Icons.ONLINE }
+    $miTitle.Text = "SCI RMM: $statName ($($st.hostname))"
+    $miMetrics.Text = "CPU: $($st.cpuPercent)% | RAM: $($st.ramUsedPct)% | Free: $($st.diskFreeGb) GB"
+    $miSyncTime.Text = "Last Sync: $($st.lastCheckin) (v$($st.agentVersion))"
+    $tip = "SCI RMM: $statName | Disk Free: $($st.diskFreeGb)GB | $($st.lastCheckin)"
+    if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
+    $notify.Text = $tip
+  } else {
+    $notify.Icon = $script:Icons.OFFLINE
+    $miTitle.Text = "SCI RMM: Waiting for first check-in"
+    $tip = "SCI RMM Agent: Waiting for check-in..."
+    $notify.Text = $tip
+  }
+
+  # Handle remote IT Quick Assist launch flag in interactive session
+  foreach ($fDir in @("C:\\ProgramData\\SCI-RMM", (Join-Path $env:LOCALAPPDATA "SCI-RMM"), $ScriptDir)) {
+    $qaFlag = Join-Path $fDir "open-quick-assist.flag"
+    if (Test-Path $qaFlag) {
+      Remove-Item $qaFlag -Force -ErrorAction SilentlyContinue
+      $notify.ShowBalloonTip(6000, "IT Support Remote Assistance", "Opening Windows Quick Assist for IT troubleshooting...", [System.Windows.Forms.ToolTipIcon]::Info)
+      try { Start-Process "ms-quick-assist:" } catch {}
+    }
+  }
+}
+
+$showDetails = {
+  $st = Get-LatestRmmStatus
+  if ($st) {
+    $rdpTxt = if ($st.rdpEnabled) { "Enabled (Port $($st.rdpPort) Listening: $($st.rdpListening))" } else { "Disabled (IT can enable remotely)" }
+    $msg = "SCI Endpoint RMM Agent Status\`n" +
+           "----------------------------------------\`n" +
+           "Agent Status : $($st.status)\`n" +
+           "Hostname     : $($st.hostname)\`n" +
+           "IP Address   : $($st.ipAddress)\`n" +
+           "Last Check-In: $($st.lastCheckin)\`n" +
+           "Server URL   : $($st.serverOrigin)\`n" +
+           "CPU / RAM    : $($st.cpuPercent)% / $($st.ramUsedPct)%\`n" +
+           "Disk Free    : $($st.diskFreeGb) GB ($($st.diskUsedPct)% used)\`n" +
+           "Windows RDC  : $rdpTxt\`n" +
+           "Apps Tracked : $($st.softwareCount)\`n" +
+           "Active Errors: $($st.errorsCount)\`n" +
+           "Agent Version: v$($st.agentVersion)"
+    [System.Windows.Forms.MessageBox]::Show($msg, "SCI RMM Health & Diagnostics", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+  } else {
+    [System.Windows.Forms.MessageBox]::Show("SCI RMM Agent is installed and waiting for its first check-in with $PortalUrl.", "SCI RMM Health & Diagnostics", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+  }
+}
+
+$miSyncNow.Add_Click({
+  $vbs = Find-AgentLauncher
+  if ($vbs) {
+    Start-Process -FilePath $WscriptExe -ArgumentList @("//B", "//Nologo", ('"' + $vbs + '"')) -WindowStyle Hidden -Wait
+    Update-TrayState
+    $st = Get-LatestRmmStatus
+    if ($st) {
+      $notify.ShowBalloonTip(4000, "SCI RMM Check-In Complete", "Status: $($st.status) | Free Disk: $($st.diskFreeGb) GB | $($st.lastCheckin)", [System.Windows.Forms.ToolTipIcon]::Info)
+    }
+  }
+})
+
+$miDetails.Add_Click($showDetails)
+$notify.Add_DoubleClick($showDetails)
+
+$miQuickAssist.Add_Click({
+  try { Start-Process "ms-quick-assist:" } catch {
+    [System.Windows.Forms.MessageBox]::Show("Press Ctrl + Win + Q on your keyboard to open Windows Quick Assist.", "Remote Assistance (RDC)", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+  }
+})
+
+$miPortal.Add_Click({
+  $st = Get-LatestRmmStatus
+  $u = if ($st -and $st.serverOrigin) { $st.serverOrigin } else { $PortalUrl }
+  Start-Process $u
+})
+
+$miExit.Add_Click({
+  $script:Timer.Stop()
+  $notify.Visible = $false
+  $notify.Dispose()
+  [System.Windows.Forms.Application]::Exit()
+})
+
+$script:Timer = New-Object System.Windows.Forms.Timer
+$script:Timer.Interval = 10000
+$script:Timer.Add_Tick({ Update-TrayState })
+Update-TrayState
+$script:Timer.Start()
+
+$ctx = New-Object System.Windows.Forms.ApplicationContext
+[System.Windows.Forms.Application]::Run($ctx)`;
+  }
+
   private buildWindowsAgentScript(
     serverBase: string,
     key: string,
@@ -2648,9 +3164,10 @@ if ($AgentFile) {
     const assignedToName = clean(opts?.assignedToName);
     const assignedToEmail = clean(opts?.assignedToEmail).toLowerCase();
 
-    return `# Steradian Capital Persistent RMM Endpoint Agent v1.3.2 (Employee & HOD Laptops/PCs)
+    return `# Steradian Capital Persistent RMM Endpoint Agent v1.4.0 (Employee & HOD Laptops/PCs)
 $ErrorActionPreference = "Continue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$PortalOrigin    = "${serverBase}"
 $ServerUrl       = "${serverBase}/api/rmm/agent/checkin"
 $AgentKey        = "${key}"
 $Company         = "${company}"
@@ -2665,8 +3182,21 @@ $cpu  = Get-CimInstance Win32_Processor | Select-Object -First 1
 $bios = Get-CimInstance Win32_BIOS
 $batt = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
 $physRamBytes = (Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | Measure-Object -Property Capacity -Sum).Sum
-$net  = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown" } | Select-Object -First 1
+$netAll = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown" } | Select-Object -ExpandProperty IPAddress)
+$net  = $netAll | Select-Object -First 1
 $mac  = (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1).MacAddress
+$rdpDeny = (Get-ItemProperty -Path 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' -Name fDenyTSConnections -ErrorAction SilentlyContinue).fDenyTSConnections
+$rdpEnabled = ($rdpDeny -eq 0)
+$rdpPortNum = (Get-ItemProperty -Path 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp' -Name PortNumber -ErrorAction SilentlyContinue).PortNumber
+if (-not $rdpPortNum) { $rdpPortNum = 3389 }
+$rdpListening = [bool](Get-NetTCPConnection -LocalPort $rdpPortNum -State Listen -ErrorAction SilentlyContinue)
+$rdpInfo = [PSCustomObject]@{
+  rdpEnabled   = $rdpEnabled
+  rdpPort      = [int]$rdpPortNum
+  rdpListening = $rdpListening
+  allIps       = $netAll
+  trayActive   = [bool](Get-Process -Name "wscript" -ErrorAction SilentlyContinue)
+}
 
 $drives = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
   $t = if ($_.Size -gt 0) { [math]::Round($_.Size / 1GB, 2) } else { 0 }
@@ -2796,8 +3326,9 @@ $body = @{
   assignedToName    = $AssignedToName
   assignedToEmail   = $AssignedToEmail
   loggedInUser      = $cs.UserName
-  ipAddress         = $net.IPAddress
+  ipAddress         = $net
   macAddress        = $mac
+  rdpInfo           = $rdpInfo
   osName            = $os.Caption
   osVersion         = $os.Version
   manufacturer      = $cs.Manufacturer
@@ -2815,12 +3346,39 @@ $body = @{
   ramUsedPercent    = $ramUsed
   diskUsedPercent   = $diskUsed
   uptimeSeconds     = $uptimeSec
-  agentVersion      = "1.3.2"
+  agentVersion      = "1.4.0"
 } | ConvertTo-Json -Depth 5
 
 $headers = @{ "x-rmm-key" = $AgentKey }
 $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
 $resp = Invoke-RestMethod -Uri $ServerUrl -Method Post -Headers $headers -ContentType "application/json; charset=utf-8" -Body $bodyBytes -TimeoutSec 30
+
+# Persist local status snapshot so the Windows System Tray hidden icon always displays live health
+try {
+  $statusSnapshot = [PSCustomObject]@{
+    status        = if ($resp.data.status) { "$($resp.data.status)" } else { "ONLINE" }
+    deviceId      = "$($resp.data.deviceId)"
+    hostname      = $env:COMPUTERNAME
+    serverOrigin  = $PortalOrigin
+    lastCheckin   = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+    cpuPercent    = $cpuLoad
+    ramUsedPct    = $ramUsed
+    diskUsedPct   = $diskUsed
+    diskFreeGb    = $diskFree
+    ipAddress     = "$net"
+    rdpEnabled    = $rdpEnabled
+    rdpListening  = $rdpListening
+    rdpPort       = [int]$rdpPortNum
+    softwareCount = $softwareList.Count
+    errorsCount   = $deviceErrors.Count
+    agentVersion  = "1.4.0"
+  } | ConvertTo-Json -Depth 3
+  foreach ($sDir in @("C:\\ProgramData\\SCI-RMM", (Join-Path $env:LOCALAPPDATA "SCI-RMM"))) {
+    if (Test-Path $sDir) {
+      [System.IO.File]::WriteAllText((Join-Path $sDir "status.json"), $statusSnapshot, [System.Text.Encoding]::UTF8)
+    }
+  }
+} catch {}
 
 # Execute any queued Investigation or Authorized Cleanup commands
 if ($resp.data.pendingCommands) {
@@ -2869,38 +3427,56 @@ Write-Host "SCI RMM Check-in OK ($($env:COMPUTERNAME)) -> Status: $($resp.data.s
     const settings = await this.getSettings();
     const base = serverOrigin.replace(/\/+$/, '');
     const agentBody = this.buildWindowsAgentScript(base, settings.enrollmentKey, opts);
+    const trayBodyB64 = Buffer.from(this.buildWindowsTrayScript(base), 'utf8').toString('base64');
 
-    return `# Steradian Capital RMM — Silent Windows Installer v1.3.2 (Zero Console Popup)
-# Installs background agent & runs every 1 minute invisibly via wscript.exe (never flashes PowerShell windows).
+    return `# Steradian Capital RMM — Silent Windows Installer v1.4.0 (Zero Popup + Hidden Taskbar Tray Icon)
+# Installs background agent (1-min check-in) + System Tray hidden icon monitor (sci-rmm-tray.ps1).
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-$InstallDir = if ($IsAdmin) { "C:\\ProgramData\\SCI-RMM" } else { Join-Path $env:LOCALAPPDATA "SCI-RMM" }
-$AgentFile  = Join-Path $InstallDir "sci-rmm-agent.ps1"
-$VbsFile    = Join-Path $InstallDir "sci-rmm-launcher.vbs"
-$TaskName   = "SCI-RMM-Agent"
-$PsExe      = Join-Path $PSHOME "powershell.exe"
+$InstallDir  = if ($IsAdmin) { "C:\\ProgramData\\SCI-RMM" } else { Join-Path $env:LOCALAPPDATA "SCI-RMM" }
+$AgentFile   = Join-Path $InstallDir "sci-rmm-agent.ps1"
+$VbsFile     = Join-Path $InstallDir "sci-rmm-launcher.vbs"
+$TrayFile    = Join-Path $InstallDir "sci-rmm-tray.ps1"
+$TrayVbsFile = Join-Path $InstallDir "sci-rmm-tray-launcher.vbs"
+$TaskName    = "SCI-RMM-Agent"
+$TrayTask    = "SCI-RMM-Tray"
+$PsExe       = Join-Path $PSHOME "powershell.exe"
 if (-not (Test-Path $PsExe)) { $PsExe = "$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" }
-$WscriptExe = "$env:SystemRoot\\System32\\wscript.exe"
+$WscriptExe  = "$env:SystemRoot\\System32\\wscript.exe"
 if (-not (Test-Path $WscriptExe)) { $WscriptExe = "wscript.exe" }
 
 if (-not (Test-Path $InstallDir)) {
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 }
 
+# Stop any previously running tray instance before updating files
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -like '*sci-rmm-tray.ps1*' } |
+  ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }
+
 @'
 ${agentBody}
 '@ | Set-Content -Path $AgentFile -Encoding UTF8
 
-# Create GUI-subsystem VBScript wrapper so Task Scheduler launches PowerShell with SW_HIDE (0) & zero window flash
+# Write Windows Hidden Taskbar System Tray Monitor script cleanly without UTF-8 BOM
+$TrayDecoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("${trayBodyB64}"))
+[System.IO.File]::WriteAllText($TrayFile, $TrayDecoded, [System.Text.Encoding]::UTF8)
+
+# Create GUI-subsystem VBScript wrappers so zero console window ever appears
 $VbsContent = 'Set shell = CreateObject("WScript.Shell")' + "\`r\`n" + ('shell.Run """{0}"" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{1}""", 0, True' -f $PsExe, $AgentFile)
 [System.IO.File]::WriteAllText($VbsFile, $VbsContent, [System.Text.Encoding]::Default)
 
-# Safely remove any prior scheduled task without failing if none exists
+$TrayVbsContent = 'Set shell = CreateObject("WScript.Shell")' + "\`r\`n" + ('shell.Run """{0}"" -STA -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{1}""", 0, False' -f $PsExe, $TrayFile)
+[System.IO.File]::WriteAllText($TrayVbsFile, $TrayVbsContent, [System.Text.Encoding]::Default)
+
+# Safely remove any prior scheduled tasks without failing if none exist
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+try { Unregister-ScheduledTask -TaskName $TrayTask -Confirm:$false -ErrorAction SilentlyContinue } catch {}
 cmd.exe /c "schtasks /Delete /TN \`"$TaskName\`" /F >nul 2>&1" | Out-Null
+cmd.exe /c "schtasks /Delete /TN \`"$TrayTask\`" /F >nul 2>&1" | Out-Null
 $ErrorActionPreference = $prevEap
 
 $Registered = $false
@@ -2932,10 +3508,27 @@ if (-not $Registered) {
   $ErrorActionPreference = $prevEap
 }
 
-# Execute immediate silent first check-in via hidden launcher
+# Register Hidden Taskbar Tray Icon auto-start at Windows sign-in
+$TrayRunValue = '"{0}" //B //Nologo "{1}"' -f $WscriptExe, $TrayVbsFile
+$RunKeyPath = if ($IsAdmin) { "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" } else { "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" }
+try { Set-ItemProperty -Path $RunKeyPath -Name $TrayTask -Value $TrayRunValue -Force | Out-Null } catch {}
+try {
+  $TrayAction = New-ScheduledTaskAction -Execute $WscriptExe -Argument "//B //Nologo \`"$TrayVbsFile\`""
+  $TrayTrigger = New-ScheduledTaskTrigger -AtLogOn
+  $TraySettings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+  if ($IsAdmin) {
+    $TrayPrincipal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\\Users" -RunLevel Limited
+    Register-ScheduledTask -TaskName $TrayTask -Action $TrayAction -Trigger $TrayTrigger -Principal $TrayPrincipal -Settings $TraySettings -Force | Out-Null
+  } else {
+    Register-ScheduledTask -TaskName $TrayTask -Action $TrayAction -Trigger $TrayTrigger -Settings $TraySettings -Force | Out-Null
+  }
+} catch {}
+
+# Execute immediate silent first check-in AND start the Hidden Taskbar Tray Icon now
 Start-Process -FilePath $WscriptExe -ArgumentList @("//B", "//Nologo", "\`"$VbsFile\`"") -Wait -WindowStyle Hidden
+Start-Process -FilePath $WscriptExe -ArgumentList @("//B", "//Nologo", "\`"$TrayVbsFile\`"") -WindowStyle Hidden
 try { Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
-Write-Host "SCI RMM Agent v1.3.2 installed silently at '$AgentFile' (zero-popup wscript launcher)."`;
+Write-Host "SCI RMM Agent v1.4.0 installed silently! Check your taskbar hidden icons (^) for the 'SCI RMM' status icon."`;
   }
 
   private buildInstallerQueryString(
@@ -3036,11 +3629,17 @@ Write-Host "SCI RMM Agent v1.3.2 installed silently at '$AgentFile' (zero-popup 
     const windowsPs1 = this.buildWindowsAgentScript(base, key);
     const windowsInstallerPs1 = await this.buildWindowsInstallerScript(base);
     const oneLineInstallCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm '${base}/api/rmm/agent/download/install-agent.ps1?key=${key}' | iex"`;
-    const uninstallPs1 = `# Uninstall SCI RMM Agent
+    const uninstallPs1 = `# Uninstall SCI RMM Agent & System Tray Monitor
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -like '*sci-rmm-tray.ps1*' } |
+  ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }
 Unregister-ScheduledTask -TaskName "SCI-RMM-Agent" -Confirm:$false -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName "SCI-RMM-Tray" -Confirm:$false -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "SCI-RMM-Tray" -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "SCI-RMM-Tray" -ErrorAction SilentlyContinue
 Remove-Item -Path "C:\\ProgramData\\SCI-RMM" -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -Path (Join-Path $env:LOCALAPPDATA "SCI-RMM") -Recurse -Force -ErrorAction SilentlyContinue
-Write-Host "SCI RMM Agent removed."`;
+Write-Host "SCI RMM Agent & Tray Icon removed."`;
 
     const lanScannerPs1 = `# Steradian Capital Spiceworks-Style LAN Subnet Scanner (PowerShell)
 $ScanUrl  = "${base}/api/rmm/agent/network-scan"
@@ -3110,6 +3709,11 @@ curl -sS -X POST "$SERVER_URL" \\
       linuxBash,
       cleanupTemplates: Object.entries(CLEANUP_SCRIPTS).map(([scope, cfg]) => ({
         scope,
+        title: cfg.title,
+        description: cfg.description,
+      })),
+      troubleshootTemplates: Object.entries(TROUBLESHOOT_SCRIPTS).map(([key, cfg]) => ({
+        key,
         title: cfg.title,
         description: cfg.description,
       })),

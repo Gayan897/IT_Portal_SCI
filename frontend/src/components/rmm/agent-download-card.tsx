@@ -7,12 +7,14 @@ import {
   Copy,
   Download,
   Laptop,
+  Monitor,
   Send,
   ShieldCheck,
   Terminal,
   X,
 } from 'lucide-react';
 import { api } from '../../lib/api';
+import { captureAndUploadScreenSnapshot } from '../../lib/rmm-session';
 import { useAuthStore } from '../../stores/auth.store';
 import { cn } from '../../lib/utils';
 
@@ -46,6 +48,7 @@ export function AgentDownloadCard({
   const [errorSeverity, setErrorSeverity] = useState<'WARNING' | 'CRITICAL'>('CRITICAL');
   const [errorMessage, setErrorMessage] = useState('');
   const [reportingError, setReportingError] = useState(false);
+  const [sharingScreen, setSharingScreen] = useState(false);
   const [reportNotice, setReportNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -74,6 +77,17 @@ export function AgentDownloadCard({
     navigator.clipboard.writeText(info.oneLineInstallCmd);
     setCopiedCmd(true);
     setTimeout(() => setCopiedCmd(false), 2000);
+  };
+
+  const handleShareScreenSnapshot = async () => {
+    setSharingScreen(true);
+    try {
+      const res = await captureAndUploadScreenSnapshot();
+      setReportNotice(res.message);
+      setTimeout(() => setReportNotice(null), 7000);
+    } finally {
+      setSharingScreen(false);
+    }
   };
 
   const handleSubmitError = async (e: React.FormEvent) => {
@@ -168,7 +182,7 @@ export function AgentDownloadCard({
                   isDark ? 'text-slate-300' : 'text-slate-600',
                 )}
               >
-                Your portal login automatically connects your endpoint to IT RMM for live Online/Offline status &amp; hardware asset linking — no script required. Optionally download the agent only if IT requests full Windows drive/software scanning, or click <strong>Report PC Error / Defect</strong> to notify IT Admin immediately.
+                Your portal login automatically connects your endpoint to IT RMM for live Online/Offline status &amp; hardware asset linking. Installing the Windows agent also adds a silent <strong>SCI RMM hidden taskbar icon (^)</strong> so you can verify live health anytime and enable remote troubleshooting (RDC / Quick Assist).
               </p>
             </div>
           </div>
@@ -231,6 +245,21 @@ export function AgentDownloadCard({
                       <span>Copy PowerShell Cmd</span>
                     </>
                   )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={sharingScreen}
+                  onClick={handleShareScreenSnapshot}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-semibold border transition-colors disabled:opacity-60',
+                    isDark
+                      ? 'bg-sky-950/70 hover:bg-sky-900/70 border-sky-700/60 text-sky-200'
+                      : 'bg-sky-50 hover:bg-sky-100 border-sky-200 text-sky-700',
+                  )}
+                >
+                  <Monitor className="w-3.5 h-3.5" />
+                  <span>{sharingScreen ? 'Capturing...' : 'Share Screen to IT'}</span>
                 </button>
 
                 <button

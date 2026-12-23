@@ -9,6 +9,7 @@ import { useAuthStore } from '../../stores/auth.store';
 import { useNotificationsStore, AppNotification } from '../../stores/notifications.store';
 import { getSocket } from '../../lib/socket';
 import {
+  captureAndUploadScreenSnapshot,
   reportRmmRuntimeError,
   sendRmmSessionCheckin,
   sendRmmSessionOffline,
@@ -134,6 +135,19 @@ export function AppLayout() {
       n.referenceType === 'hr-onboarding'
     ) {
       openTab({ id: 'hr-onboarding', type: 'hr-onboarding', label: 'HR Onboarding' });
+    } else if (n.type === 'RMM_REMOTE_SESSION_REQUEST') {
+      if (n.referenceType === 'SCREEN_SHARE') {
+        void captureAndUploadScreenSnapshot(
+          n.referenceId || undefined,
+          'Shared in response to IT Support troubleshooting request',
+        );
+      } else if (isEmployee || isHod) {
+        openTab({
+          id: 'dashboard',
+          type: 'dashboard',
+          label: isHod ? 'Department Command' : 'Self-Service Desk',
+        });
+      }
     } else if (
       n.type === 'RMM_ALERT' ||
       n.type === 'RMM_CLEANUP_APPROVAL' ||
