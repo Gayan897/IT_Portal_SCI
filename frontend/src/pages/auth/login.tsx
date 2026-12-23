@@ -93,44 +93,53 @@ export function LoginPage() {
 
   return (
     <div className="min-h-[100dvh] flex items-center justify-center py-6 sm:py-10 px-3 sm:px-6 lg:px-8 font-['Inter',sans-serif] relative overflow-hidden text-slate-100 select-none">
-      {/* Background Image */}
+      {/* Crisp Background Image */}
       <div
         className="absolute inset-0 w-full h-full bg-cover bg-center bg-no-repeat transition-all duration-700 pointer-events-none"
         style={{
           backgroundImage: "url('/login-bg.jpg')",
-          filter: 'blur(1.5px)',
-          transform: 'scale(1.02)',
+          filter: 'brightness(0.92) contrast(1.04) saturate(1.05)',
         }}
       />
 
-      {/* Glass Overlays */}
-      <div className="absolute inset-0 bg-slate-950/45 backdrop-contrast-[1.05] pointer-events-none" />
-      <div className="absolute inset-0 bg-gradient-to-t from-slate-950/85 via-transparent to-slate-950/70 pointer-events-none" />
-
-      {/* Ambient Glow Mesh Orbs */}
-      <div className="absolute -top-32 -left-32 w-96 h-96 rounded-full blur-[110px] pointer-events-none opacity-40 animate-pulse bg-blue-600/40" />
+      {/* Refined Corporate Scrim & Vignette */}
       <div
-        className="absolute -bottom-32 -right-32 w-96 h-96 rounded-full blur-[110px] pointer-events-none opacity-30 animate-pulse bg-cyan-500/30"
-        style={{ animationDelay: '2s' }}
+        className="absolute inset-0 pointer-events-none"
+        style={{
+          background:
+            'linear-gradient(135deg, rgba(2, 6, 23, 0.70) 0%, rgba(15, 23, 42, 0.34) 48%, rgba(2, 6, 23, 0.66) 100%)',
+        }}
+      />
+      <div className="absolute inset-0 bg-gradient-to-t from-slate-950/75 via-transparent to-slate-950/45 pointer-events-none" />
+
+      {/* Subtle Enterprise Grid Texture */}
+      <div
+        className="absolute inset-0 pointer-events-none opacity-[0.045]"
+        style={{
+          backgroundImage:
+            'linear-gradient(to right, rgba(255,255,255,0.6) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.6) 1px, transparent 1px)',
+          backgroundSize: '48px 48px',
+        }}
+      />
+
+      {/* Soft Static Radial Highlight */}
+      <div
+        className="absolute inset-0 pointer-events-none"
+        style={{
+          background:
+            'radial-gradient(ellipse 60% 45% at 50% 18%, rgba(59, 130, 246, 0.14) 0%, transparent 70%)',
+        }}
       />
 
       <style>{`
         @keyframes modernCardEntrance {
           0% {
             opacity: 0;
-            transform: translateY(28px) scale(0.96);
+            transform: translateY(20px) scale(0.98);
           }
           100% {
             opacity: 1;
             transform: translateY(0px) scale(1);
-          }
-        }
-        @keyframes floatSubtle {
-          0%, 100% {
-            transform: translateY(0px);
-          }
-          50% {
-            transform: translateY(-5px);
           }
         }
         @keyframes borderShimmer {
@@ -139,28 +148,28 @@ export function LoginPage() {
           100% { background-position: 0% 50%; }
         }
         .login-card-animated {
-          animation: modernCardEntrance 0.65s cubic-bezier(0.16, 1, 0.3, 1) forwards, floatSubtle 6s ease-in-out infinite 0.75s;
+          animation: modernCardEntrance 0.55s cubic-bezier(0.16, 1, 0.3, 1) forwards;
         }
       `}</style>
 
-      {/* Glass Sign-In Card */}
-      <div className="relative z-10 w-full max-w-[480px] login-card-animated">
+      {/* Sign-In Card */}
+      <div className="relative z-10 w-full max-w-[460px] login-card-animated">
         <div
-          className="rounded-3xl border border-white/20 shadow-2xl overflow-hidden transition-all duration-300"
+          className="rounded-2xl border border-white/15 shadow-2xl overflow-hidden transition-all duration-300"
           style={{
-            background: 'rgba(11, 18, 33, 0.62)',
-            backdropFilter: 'blur(20px)',
-            WebkitBackdropFilter: 'blur(20px)',
+            background: 'rgba(10, 17, 32, 0.78)',
+            backdropFilter: 'blur(6px)',
+            WebkitBackdropFilter: 'blur(6px)',
             boxShadow:
-              '0 25px 50px -12px rgba(0,0,0,0.7), 0 0 35px -5px rgba(59,130,246,0.25), inset 0 1px 0 rgba(255,255,255,0.18)',
+              '0 24px 48px -12px rgba(2, 6, 23, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.12)',
           }}
         >
           {/* Animated top shimmer bar */}
           <div
-            className="h-1.5 w-full bg-gradient-to-r from-blue-500 via-cyan-400 to-indigo-500"
+            className="h-1 w-full bg-gradient-to-r from-blue-500 via-cyan-400 to-indigo-500"
             style={{
               backgroundSize: '200% 200%',
-              animation: 'borderShimmer 4s ease infinite',
+              animation: 'borderShimmer 6s ease infinite',
             }}
           />
 
@@ -168,7 +177,7 @@ export function LoginPage() {
             {/* Header */}
             <div className="text-center mb-6">
               <div
-                className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-[11px] font-bold tracking-wide uppercase mb-3 border backdrop-blur-md shadow-sm"
+                className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-[11px] font-bold tracking-wide uppercase mb-3 border backdrop-blur-sm shadow-sm"
                 style={{
                   background: 'rgba(59, 130, 246, 0.15)',
                   borderColor: 'rgba(59, 130, 246, 0.35)',
@@ -198,7 +207,7 @@ export function LoginPage() {
 
             {/* Unified Access Notice */}
             <div
-              className="mb-5 p-3.5 rounded-2xl border text-xs backdrop-blur-md"
+              className="mb-5 p-3.5 rounded-2xl border text-xs backdrop-blur-sm"
               style={{
                 background: 'rgba(59, 130, 246, 0.12)',
                 borderColor: 'rgba(59, 130, 246, 0.35)',
