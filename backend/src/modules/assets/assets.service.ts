@@ -477,9 +477,15 @@ export class AssetsService implements OnModuleInit {
     // 1. EMPLOYEE: Can ONLY view assets specifically assigned to their person.
     if (user?.role === Role.EMPLOYEE) {
       assets = assets.filter((a) => {
+        const explicitlyUnassigned =
+          a.allocationStatus === 'IT_POOL' && !a.rmmDeviceId && !a.assignedToEmail && !a.assignedToId;
+        if (explicitlyUnassigned) return false;
+
         const isAssigned =
           a.allocationStatus === 'ASSIGNED_ACTIVE' ||
-          (!a.allocationStatus && Boolean((a.assignedToName || '').trim()));
+          a.status === 'IN_USE' ||
+          Boolean(a.rmmDeviceId) ||
+          Boolean((a.assignedToName || a.assignedToEmail || a.assignedToId || '').trim());
         if (!isAssigned) return false;
         return this.matchesUserPerson(a, user);
       });

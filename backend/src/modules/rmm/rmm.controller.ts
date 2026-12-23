@@ -187,10 +187,15 @@ export class RmmController {
   @Post('devices/:id/request-remote-session')
   @ApiBearerAuth()
   @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT)
-  @ApiOperation({ summary: 'Notify a logged-in Employee/HOD to start Remote Troubleshooting (Screen Share / Quick Assist)' })
+  @ApiOperation({ summary: 'Notify a logged-in Employee/HOD to start Live AnyDesk-style RDC / Screen Share / Quick Assist' })
   requestRemoteSession(
     @Param('id') id: string,
-    @Body() body: { mode?: 'SCREEN_SHARE' | 'QUICK_ASSIST' | 'INSTALL_AGENT'; note?: string },
+    @Body()
+    body: {
+      mode?: 'LIVE_RDC' | 'SCREEN_SHARE' | 'QUICK_ASSIST' | 'INSTALL_AGENT';
+      note?: string;
+      sessionId?: string;
+    },
     @CurrentUser() user: any,
   ) {
     return this.rmmService.requestRemoteSession(id, body, user);

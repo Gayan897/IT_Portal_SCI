@@ -14,7 +14,8 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../../lib/api';
-import { captureAndUploadScreenSnapshot } from '../../lib/rmm-session';
+import { captureAndUploadScreenSnapshot, getLastRmmDeviceId } from '../../lib/rmm-session';
+import { AnyDeskRdcModal, formatDeskId } from './anydesk-rdc-modal';
 import { useAuthStore } from '../../stores/auth.store';
 import { cn } from '../../lib/utils';
 
@@ -49,6 +50,7 @@ export function AgentDownloadCard({
   const [errorMessage, setErrorMessage] = useState('');
   const [reportingError, setReportingError] = useState(false);
   const [sharingScreen, setSharingScreen] = useState(false);
+  const [liveSessionId, setLiveSessionId] = useState<string | null>(null);
   const [reportNotice, setReportNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -77,6 +79,14 @@ export function AgentDownloadCard({
     navigator.clipboard.writeText(info.oneLineInstallCmd);
     setCopiedCmd(true);
     setTimeout(() => setCopiedCmd(false), 2000);
+  };
+
+  const handleStartLiveSupport = () => {
+    const deskId = String(Math.floor(100000000 + Math.random() * 899999999));
+    setLiveSessionId(deskId);
+    setReportNotice(
+      `Live AnyDesk Desk ID ready: ${formatDeskId(deskId)} — share this ID with IT Support.`,
+    );
   };
 
   const handleShareScreenSnapshot = async () => {
@@ -249,6 +259,15 @@ export function AgentDownloadCard({
 
                 <button
                   type="button"
+                  onClick={handleStartLiveSupport}
+                  className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shadow-xs transition-colors"
+                >
+                  <Monitor className="w-3.5 h-3.5" />
+                  <span>Start Live Support (AnyDesk)</span>
+                </button>
+
+                <button
+                  type="button"
                   disabled={sharingScreen}
                   onClick={handleShareScreenSnapshot}
                   className={cn(
@@ -384,6 +403,16 @@ export function AgentDownloadCard({
             </form>
           </div>
         </div>
+      )}
+      {liveSessionId && (
+        <AnyDeskRdcModal
+          sessionId={liveSessionId}
+          role="host"
+          localName={user?.displayName || user?.email || 'Employee'}
+          remoteLabel="IT Support"
+          deviceId={getLastRmmDeviceId() || undefined}
+          onClose={() => setLiveSessionId(null)}
+        />
       )}
     </>
   );

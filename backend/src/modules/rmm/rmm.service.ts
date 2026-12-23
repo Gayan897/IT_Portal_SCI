@@ -1049,17 +1049,24 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
 
   async requestRemoteSession(
     deviceId: string,
-    body: { mode?: 'SCREEN_SHARE' | 'QUICK_ASSIST' | 'INSTALL_AGENT'; note?: string },
+    body: {
+      mode?: 'LIVE_RDC' | 'SCREEN_SHARE' | 'QUICK_ASSIST' | 'INSTALL_AGENT';
+      note?: string;
+      sessionId?: string;
+    },
     user: any,
   ) {
     const devSnap = await this.firebaseService.doc(this.DEVICES_COL, deviceId).get();
     if (!devSnap.exists) throw new NotFoundException('Monitored device not found');
 
     const dev: any = { id: devSnap.id, ...(devSnap.data() as any) };
-    const mode = body?.mode || 'SCREEN_SHARE';
+    const mode = body?.mode || 'LIVE_RDC';
     const actorName = user?.displayName || user?.email || 'IT Support';
     const targetEmail = String(dev.assignedToEmail || '').trim().toLowerCase();
     const now = new Date().toISOString();
+    const sessionId =
+      String(body?.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '') ||
+      String(Math.floor(100000000 + Math.random() * 899999999));
 
     let targetUserId = '';
     if (targetEmail) {
@@ -1084,7 +1091,9 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
 
     if (targetUserId) {
       const title =
-        mode === 'QUICK_ASSIST'
+        mode === 'LIVE_RDC'
+          ? `Incoming Remote Control (ID ${sessionId.replace(/(\d{3})(?=\d)/g, '$1 ')}) — ${actorName}`
+          : mode === 'QUICK_ASSIST'
           ? `Remote Control Request (Quick Assist) — ${actorName}`
           : mode === 'INSTALL_AGENT'
           ? `IT RMM Agent Setup Requested — ${actorName}`
@@ -1092,14 +1101,16 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
 
       const message =
         body?.note?.trim() ||
-        `${actorName} is ready to troubleshoot ${dev.displayName || dev.hostname}. Click to share screen or launch Windows Quick Assist.`;
+        (mode === 'LIVE_RDC'
+          ? `${actorName} is requesting live AnyDesk-style access to ${dev.displayName || dev.hostname}. Click Accept to start live screen sharing.`
+          : `${actorName} is ready to troubleshoot ${dev.displayName || dev.hostname}. Click to share screen or launch Windows Quick Assist.`);
 
       await this.notificationsService.sendNotification({
         userId: targetUserId,
         title,
         message,
         type: 'RMM_REMOTE_SESSION_REQUEST',
-        referenceId: deviceId,
+        referenceId: mode === 'LIVE_RDC' ? sessionId : deviceId,
         referenceType: mode,
       });
     }
@@ -1108,6 +1119,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       {
         lastRemoteSessionRequestedAt: now,
         lastRemoteSessionMode: mode,
+        lastRemoteSessionId: sessionId,
         lastRemoteSessionBy: actorName,
       },
       { merge: true },
@@ -1117,6 +1129,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       ok: true,
       notifiedUser: Boolean(targetUserId),
       mode,
+      sessionId,
       deviceId,
     };
   }
@@ -1886,22 +1899,80 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
+    // Resolve matching portal user (Employee / HOD) so My IT Assets always lists synced devices
+    let resolvedUser: any = null;
+    try {
+      const targetEmail = norm(dev.assignedToEmail);
+      const targetName = norm(dev.assignedToName);
+      const rawLogin = String(dev.loggedInUser || '').trim();
+      const shortLogin = norm(rawLogin.includes('\\') ? rawLogin.split('\\').pop() : rawLogin);
+
+      if (targetEmail || targetName || shortLogin.length >= 3) {
+        const usersSnap = await this.firebaseService.collection('users').get();
+        resolvedUser =
+          usersSnap.docs
+            .map((u) => ({ id: u.id, ...(u.data() as any) }))
+            .find((u) => {
+              const uEmail = norm(u.email);
+              const uName = norm(
+                u.displayName || `${u.firstName || ''} ${u.lastName || ''}`.trim(),
+              );
+              if (targetEmail && uEmail === targetEmail) return true;
+              if (targetName && uName && (uName === targetName || uName.includes(targetName) || targetName.includes(uName))) return true;
+              if (shortLogin.length >= 3) {
+                const emailPrefix = uEmail.split('@')[0];
+                if (emailPrefix === shortLogin || (uName && uName.includes(shortLogin))) return true;
+              }
+              return false;
+            }) || null;
+      }
+    } catch {
+      resolvedUser = null;
+    }
+
+    const effectiveAssignedToId = resolvedUser?.id || dev.assignedToId || null;
+    const effectiveAssignedToName = String(
+      dev.assignedToName ||
+        resolvedUser?.displayName ||
+        `${resolvedUser?.firstName || ''} ${resolvedUser?.lastName || ''}`.trim() ||
+        '',
+    ).trim();
+    const effectiveAssignedToEmail = String(
+      dev.assignedToEmail || resolvedUser?.email || '',
+    )
+      .trim()
+      .toLowerCase();
+    const effectiveCompany =
+      dev.company || resolvedUser?.company || 'SCI';
+    const effectiveDepartment =
+      dev.department || resolvedUser?.departmentName || resolvedUser?.department || '';
+
     const now = new Date().toISOString();
     if (matchedDoc) {
       const assetData: any = matchedDoc.data();
       const syncedFields = this.buildRmmAssetFields(dev, assetData);
+      const nextAssignedName = assetData.assignedToName || effectiveAssignedToName || null;
+      const nextAssignedEmail =
+        assetData.assignedToEmail || effectiveAssignedToEmail || null;
+      const nextAssignedId =
+        assetData.assignedToId || (nextAssignedName ? effectiveAssignedToId : null);
+      const hasOwner = Boolean(nextAssignedName || nextAssignedEmail || nextAssignedId);
+
       const updates: any = {
         ...syncedFields,
-        ...( !assetData.company && dev.company ? { company: dev.company } : {} ),
-        ...( !(assetData.department || assetData.departmentName) && dev.department
-          ? { department: dev.department, departmentName: dev.department }
-          : {} ),
-        ...( !assetData.assignedToName && dev.assignedToName
+        ...(!assetData.company && effectiveCompany ? { company: effectiveCompany } : {}),
+        ...(!(assetData.department || assetData.departmentName) && effectiveDepartment
+          ? { department: effectiveDepartment, departmentName: effectiveDepartment }
+          : {}),
+        ...(hasOwner
           ? {
-              assignedToName: dev.assignedToName,
-              assignedToEmail: dev.assignedToEmail || assetData.assignedToEmail || null,
+              assignedToId: nextAssignedId || null,
+              assignedToName: nextAssignedName || null,
+              assignedToEmail: nextAssignedEmail || null,
+              allocationStatus: 'ASSIGNED_ACTIVE',
+              status: 'IN_USE',
             }
-          : {} ),
+          : {}),
         rmmDeviceId: dev.id,
         rmmLastSeenAt: dev.lastSeenAt || now,
         updatedAt: now,
@@ -1911,6 +1982,8 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         {
           assetId: matchedDoc.id,
           assetTag: assetData.assetCode || assetData.assetTag || '',
+          ...(nextAssignedName && !dev.assignedToName ? { assignedToName: nextAssignedName } : {}),
+          ...(nextAssignedEmail && !dev.assignedToEmail ? { assignedToEmail: nextAssignedEmail } : {}),
           updatedAt: now,
         },
         { merge: true },
@@ -1934,6 +2007,9 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
 
     const newAssetId = this.firebaseService.generateId('assets');
     const syncedFields = this.buildRmmAssetFields(dev);
+    const hasNewOwner = Boolean(
+      effectiveAssignedToName || effectiveAssignedToEmail || effectiveAssignedToId,
+    );
     const newAsset = {
       id: newAssetId,
       assetCode: assetTag,
@@ -1956,12 +2032,15 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
           ? 'SERVER'
           : 'DESKTOP',
       ...syncedFields,
-      company: dev.company || 'SCI',
-      departmentName: dev.department || '',
-      department: dev.department || '',
-      assignedToName: dev.assignedToName || null,
-      assignedToEmail: dev.assignedToEmail || null,
-      status: dev.assignedToName ? 'IN_USE' : 'AVAILABLE',
+      company: effectiveCompany,
+      departmentName: effectiveDepartment,
+      department: effectiveDepartment,
+      designation: resolvedUser?.designation || '',
+      assignedToId: hasNewOwner ? effectiveAssignedToId : null,
+      assignedToName: effectiveAssignedToName || null,
+      assignedToEmail: effectiveAssignedToEmail || null,
+      allocationStatus: hasNewOwner ? 'ASSIGNED_ACTIVE' : 'IT_POOL',
+      status: hasNewOwner ? 'IN_USE' : 'AVAILABLE',
       rmmDeviceId: dev.id,
       rmmLastSeenAt: dev.lastSeenAt || now,
       createdAt: now,

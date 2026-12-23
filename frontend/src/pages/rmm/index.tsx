@@ -42,6 +42,7 @@ import { cn, formatTimeAgo } from '../../lib/utils';
 import { useAuthStore } from '../../stores/auth.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { COMPANY_DEPARTMENT_DATA } from '../../data/company-departments';
+import { AnyDeskRdcModal, normalizeDeskId } from '../../components/rmm/anydesk-rdc-modal';
 
 type RmmTab = 'devices' | 'software' | 'alerts' | 'deploy' | 'settings';
 
@@ -233,6 +234,12 @@ export function RmmPage() {
   const [downloadingRdp, setDownloadingRdp] = useState(false);
   const [screenSnapshot, setScreenSnapshot] = useState<any | null>(null);
   const [loadingSnapshot, setLoadingSnapshot] = useState(false);
+  const [activeTechRdc, setActiveTechRdc] = useState<{
+    sessionId: string;
+    remoteLabel: string;
+    deviceId?: string;
+  } | null>(null);
+  const [joinDeskIdInput, setJoinDeskIdInput] = useState('');
 
   // Settings draft
   const [settingsDraft, setSettingsDraft] = useState<any>(null);
@@ -486,6 +493,50 @@ export function RmmPage() {
     } finally {
       setRunningTroubleshoot(null);
     }
+  };
+
+  const handleStartLiveAnyDesk = async (device: any) => {
+    try {
+      setRequestingRemote('LIVE_RDC');
+      const res = await api.post(`/rmm/devices/${device.id}/request-remote-session`, {
+        mode: 'LIVE_RDC',
+      });
+      const sessionId = res.data?.sessionId;
+      if (sessionId) {
+        setActiveTechRdc({
+          sessionId,
+          remoteLabel: device.displayName || device.hostname || 'Remote PC',
+          deviceId: device.id,
+        });
+      }
+      setBanner({
+        type: 'ok',
+        text: res.data?.notifiedUser
+          ? `Live AnyDesk request sent to ${device.assignedToName || device.displayName}! Waiting for acceptance...`
+          : `Session created (ID ${sessionId}). Ask the user to join via Desk ID.`,
+      });
+    } catch (err: any) {
+      setBanner({
+        type: 'err',
+        text: err?.response?.data?.message || 'Failed to initiate Live RDC session.',
+      });
+    } finally {
+      setRequestingRemote(null);
+    }
+  };
+
+  const handleJoinByDeskId = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = normalizeDeskId(joinDeskIdInput);
+    if (cleaned.length < 6) {
+      setBanner({ type: 'err', text: 'Enter a valid 9-digit Remote Desk ID.' });
+      return;
+    }
+    setActiveTechRdc({
+      sessionId: cleaned,
+      remoteLabel: `Desk ${cleaned}`,
+    });
+    setJoinDeskIdInput('');
   };
 
   const handleRequestRemoteSession = async (
@@ -961,6 +1012,22 @@ export function RmmPage() {
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            <form onSubmit={handleJoinByDeskId} className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={joinDeskIdInput}
+                onChange={(e) => setJoinDeskIdInput(e.target.value)}
+                placeholder="Join Desk ID..."
+                className="w-32 sm:w-36 bg-slate-900/90 border border-rose-500/40 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white placeholder:text-slate-400"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                className="bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs"
+              >
+                <Monitor className="w-3.5 h-3.5 mr-1" /> Connect
+              </Button>
+            </form>
             <Button
               type="button"
               size="sm"
@@ -2726,11 +2793,20 @@ export function RmmPage() {
                     <Button
                       type="button"
                       size="sm"
+                      isLoading={requestingRemote === 'LIVE_RDC'}
+                      onClick={() => handleStartLiveAnyDesk(selectedDevice)}
+                      className="h-7 px-2.5 text-[11px] bg-rose-600 hover:bg-rose-700 text-white font-bold shadow-xs"
+                    >
+                      <Monitor className="w-3 h-3 mr-1" /> Connect Live (AnyDesk)
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
                       isLoading={downloadingRdp}
                       onClick={() => handleDownloadRdp(selectedDevice)}
                       className="h-7 px-2.5 text-[11px] bg-sky-600 hover:bg-sky-700 text-white font-semibold"
                     >
-                      <Download className="w-3 h-3 mr-1" /> Download .rdp
+                      <Download className="w-3 h-3 mr-1" /> .rdp
                     </Button>
                     <Button
                       type="button"
@@ -3049,6 +3125,17 @@ export function RmmPage() {
             </div>
           </div>
         </div>
+      )}
+      {/* Active AnyDesk-Style Live Remote Desktop Viewer */}
+      {activeTechRdc && (
+        <AnyDeskRdcModal
+          sessionId={activeTechRdc.sessionId}
+          role="tech"
+          localName={user?.displayName || user?.email || 'IT Support'}
+          remoteLabel={activeTechRdc.remoteLabel}
+          deviceId={activeTechRdc.deviceId}
+          onClose={() => setActiveTechRdc(null)}
+        />
       )}
     </div>
   );
