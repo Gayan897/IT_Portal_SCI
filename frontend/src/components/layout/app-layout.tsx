@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Bell, Monitor, PhoneOff, X } from 'lucide-react';
+import { Bell, X } from 'lucide-react';
 import { ZammadSidebar } from './zammad-sidebar';
 import { ZammadSecondaryPanel } from './zammad-secondary-panel';
 import { ZammadTabBar } from './zammad-tab-bar';
@@ -9,13 +9,10 @@ import { useAuthStore } from '../../stores/auth.store';
 import { useNotificationsStore, AppNotification } from '../../stores/notifications.store';
 import { getSocket } from '../../lib/socket';
 import {
-  captureAndUploadScreenSnapshot,
-  getLastRmmDeviceId,
   reportRmmRuntimeError,
   sendRmmSessionCheckin,
   sendRmmSessionOffline,
 } from '../../lib/rmm-session';
-import { AnyDeskRdcModal, formatDeskId } from '../rmm/anydesk-rdc-modal';
 
 // Page Views
 import { DashboardPage } from '../../pages/dashboard/index';
@@ -52,18 +49,6 @@ export function AppLayout() {
   const location = useLocation();
   const navigate = useNavigate();
 
-  // Incoming AnyDesk-style Remote Control Session (for Employees / HODs / Targets)
-  const [incomingRdc, setIncomingRdc] = useState<{
-    sessionId: string;
-    title: string;
-    message: string;
-    notifId: string;
-  } | null>(null);
-  const [activeHostRdc, setActiveHostRdc] = useState<{
-    sessionId: string;
-    remoteLabel: string;
-  } | null>(null);
-
   // Global real-time WebSocket notification listener + 15s background sync fallback
   useEffect(() => {
     if (!user?.id) return;
@@ -71,14 +56,6 @@ export function AppLayout() {
     const s = getSocket();
     const onNotif = (notif: AppNotification) => {
       pushRealtimeNotification(notif);
-      if (notif?.type === 'RMM_REMOTE_SESSION_REQUEST' && notif?.referenceType === 'LIVE_RDC' && notif?.referenceId) {
-        setIncomingRdc({
-          sessionId: notif.referenceId,
-          title: notif.title,
-          message: notif.message,
-          notifId: notif.id,
-        });
-      }
     };
     const onRefresh = () => {
       fetchNotifications();
@@ -157,26 +134,6 @@ export function AppLayout() {
       n.referenceType === 'hr-onboarding'
     ) {
       openTab({ id: 'hr-onboarding', type: 'hr-onboarding', label: 'HR Onboarding' });
-    } else if (n.type === 'RMM_REMOTE_SESSION_REQUEST') {
-      if (n.referenceType === 'LIVE_RDC' && n.referenceId) {
-        setIncomingRdc({
-          sessionId: n.referenceId,
-          title: n.title,
-          message: n.message,
-          notifId: n.id,
-        });
-      } else if (n.referenceType === 'SCREEN_SHARE') {
-        void captureAndUploadScreenSnapshot(
-          n.referenceId || undefined,
-          'Shared in response to IT Support troubleshooting request',
-        );
-      } else if (isEmployee || isHod) {
-        openTab({
-          id: 'dashboard',
-          type: 'dashboard',
-          label: isHod ? 'Department Command' : 'Self-Service Desk',
-        });
-      }
     } else if (
       n.type === 'RMM_ALERT' ||
       n.type === 'RMM_CLEANUP_APPROVAL' ||
@@ -492,72 +449,6 @@ export function AppLayout() {
           {renderActiveTabContent()}
         </main>
       </div>
-
-      {/* Incoming AnyDesk-Style Remote Support Accept / Decline Dialog */}
-      {incomingRdc && !activeHostRdc && (
-        <div className="fixed inset-0 z-[125] flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm print:hidden">
-          <div className="bg-slate-900 border border-rose-500/50 rounded-2xl max-w-md w-full p-5 text-white shadow-2xl space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-11 h-11 rounded-xl bg-rose-600 flex items-center justify-center shrink-0">
-                <Monitor className="w-5 h-5 text-white animate-pulse" />
-              </div>
-              <div className="min-w-0">
-                <p className="text-[10px] font-bold uppercase tracking-wider text-rose-400">
-                  Incoming Remote Control Request
-                </p>
-                <h4 className="text-sm font-bold text-white leading-snug mt-0.5">
-                  {incomingRdc.title}
-                </h4>
-                <p className="text-xs text-slate-300 mt-1">{incomingRdc.message}</p>
-                <p className="text-[11px] font-mono text-orange-300 mt-2">
-                  Desk ID: {formatDeskId(incomingRdc.sessionId)}
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
-              <button
-                type="button"
-                onClick={() => {
-                  getSocket().emit('rdc:decline', {
-                    sessionId: incomingRdc.sessionId,
-                    reason: `${user?.displayName || 'User'} declined the remote request.`,
-                  });
-                  void markAsRead(incomingRdc.notifId);
-                  setIncomingRdc(null);
-                }}
-                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 flex items-center gap-1.5"
-              >
-                <PhoneOff className="w-3.5 h-3.5" /> Decline
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const sid = incomingRdc.sessionId;
-                  const lbl = incomingRdc.title;
-                  void markAsRead(incomingRdc.notifId);
-                  setIncomingRdc(null);
-                  setActiveHostRdc({ sessionId: sid, remoteLabel: lbl });
-                }}
-                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white flex items-center gap-1.5 shadow-sm"
-              >
-                <Monitor className="w-3.5 h-3.5" /> Accept &amp; Share Screen
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Active Live AnyDesk Host Floating Bar */}
-      {activeHostRdc && (
-        <AnyDeskRdcModal
-          sessionId={activeHostRdc.sessionId}
-          role="host"
-          localName={user?.displayName || user?.email || 'Employee'}
-          remoteLabel={activeHostRdc.remoteLabel}
-          deviceId={getLastRmmDeviceId() || undefined}
-          onClose={() => setActiveHostRdc(null)}
-        />
-      )}
 
       {/* Real-time WebSocket Toast Notification */}
       {toast && (

@@ -125,21 +125,6 @@ export function ZammadSecondaryPanel() {
         type: 'hr-onboarding',
         label: 'HR Onboarding',
       });
-    } else if (n.type === 'RMM_REMOTE_SESSION_REQUEST') {
-      if (n.referenceType === 'SCREEN_SHARE') {
-        import('../../lib/rmm-session').then(({ captureAndUploadScreenSnapshot }) => {
-          void captureAndUploadScreenSnapshot(
-            n.referenceId || undefined,
-            'Shared in response to IT Support troubleshooting request',
-          );
-        });
-      } else {
-        openTab({
-          id: 'dashboard',
-          type: 'dashboard',
-          label: 'Dashboard',
-        });
-      }
     } else if (
       n.type === 'RMM_ALERT' ||
       n.type === 'RMM_CLEANUP_APPROVAL' ||

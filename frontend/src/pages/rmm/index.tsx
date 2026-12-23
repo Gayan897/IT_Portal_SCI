@@ -42,7 +42,6 @@ import { cn, formatTimeAgo } from '../../lib/utils';
 import { useAuthStore } from '../../stores/auth.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { COMPANY_DEPARTMENT_DATA } from '../../data/company-departments';
-import { AnyDeskRdcModal, normalizeDeskId } from '../../components/rmm/anydesk-rdc-modal';
 
 type RmmTab = 'devices' | 'software' | 'alerts' | 'deploy' | 'settings';
 
@@ -227,19 +226,6 @@ export function RmmPage() {
   const [commandInput, setCommandInput] = useState('');
   const [presetName, setPresetName] = useState('Custom Command');
   const [queuingCommand, setQueuingCommand] = useState(false);
-
-  // RDC & Troubleshooting state
-  const [runningTroubleshoot, setRunningTroubleshoot] = useState<string | null>(null);
-  const [requestingRemote, setRequestingRemote] = useState<string | null>(null);
-  const [downloadingRdp, setDownloadingRdp] = useState(false);
-  const [screenSnapshot, setScreenSnapshot] = useState<any | null>(null);
-  const [loadingSnapshot, setLoadingSnapshot] = useState(false);
-  const [activeTechRdc, setActiveTechRdc] = useState<{
-    sessionId: string;
-    remoteLabel: string;
-    deviceId?: string;
-  } | null>(null);
-  const [joinDeskIdInput, setJoinDeskIdInput] = useState('');
 
   // Settings draft
   const [settingsDraft, setSettingsDraft] = useState<any>(null);
@@ -435,24 +421,11 @@ export function RmmPage() {
     }
   };
 
-  const fetchDeviceSnapshot = async (deviceId: string) => {
-    try {
-      setLoadingSnapshot(true);
-      const res = await api.get(`/rmm/devices/${deviceId}/screen-snapshot`);
-      setScreenSnapshot(res.data?.imageDataUrl ? res.data : null);
-    } catch {
-      setScreenSnapshot(null);
-    } finally {
-      setLoadingSnapshot(false);
-    }
-  };
-
   const openDeviceModal = async (device: any, cleanupPreset?: { alertId?: string; reason?: string }) => {
     setSelectedDevice(device);
     setCommandInput('');
     setPresetName('Custom Command');
     setModalSoftwareSearch('');
-    setScreenSnapshot(null);
     setCleanupAlertId(cleanupPreset?.alertId || null);
     setCleanupReason(cleanupPreset?.reason || '');
     try {
@@ -463,143 +436,6 @@ export function RmmPage() {
       setDeviceCommands([]);
     } finally {
       setLoadingCommands(false);
-    }
-    void fetchDeviceSnapshot(device.id);
-  };
-
-  const handleTroubleshootAction = async (deviceId: string, actionKey: string, label: string) => {
-    try {
-      setRunningTroubleshoot(actionKey);
-      const res = await api.post(`/rmm/devices/${deviceId}/troubleshoot`, {
-        action: actionKey,
-      });
-      if (res.data?.id) {
-        setDeviceCommands((prev) => [res.data, ...prev]);
-        setBanner({
-          type: 'ok',
-          text: `"${label}" queued for endpoint execution on next check-in (~60s).`,
-        });
-      } else {
-        setBanner({
-          type: 'ok',
-          text: `Remote assistance notification sent to user for "${label}".`,
-        });
-      }
-    } catch (err: any) {
-      setBanner({
-        type: 'err',
-        text: err?.response?.data?.message || `Failed to run "${label}".`,
-      });
-    } finally {
-      setRunningTroubleshoot(null);
-    }
-  };
-
-  const handleStartLiveAnyDesk = async (device: any) => {
-    try {
-      setRequestingRemote('LIVE_RDC');
-      const res = await api.post(`/rmm/devices/${device.id}/request-remote-session`, {
-        mode: 'LIVE_RDC',
-      });
-      const sessionId = res.data?.sessionId;
-      if (sessionId) {
-        setActiveTechRdc({
-          sessionId,
-          remoteLabel: device.displayName || device.hostname || 'Remote PC',
-          deviceId: device.id,
-        });
-      }
-      setBanner({
-        type: 'ok',
-        text: res.data?.notifiedUser
-          ? `Live AnyDesk request sent to ${device.assignedToName || device.displayName}! Waiting for acceptance...`
-          : `Session created (ID ${sessionId}). Ask the user to join via Desk ID.`,
-      });
-    } catch (err: any) {
-      setBanner({
-        type: 'err',
-        text: err?.response?.data?.message || 'Failed to initiate Live RDC session.',
-      });
-    } finally {
-      setRequestingRemote(null);
-    }
-  };
-
-  const handleJoinByDeskId = (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = normalizeDeskId(joinDeskIdInput);
-    if (cleaned.length < 6) {
-      setBanner({ type: 'err', text: 'Enter a valid 9-digit Remote Desk ID.' });
-      return;
-    }
-    setActiveTechRdc({
-      sessionId: cleaned,
-      remoteLabel: `Desk ${cleaned}`,
-    });
-    setJoinDeskIdInput('');
-  };
-
-  const handleRequestRemoteSession = async (
-    deviceId: string,
-    mode: 'SCREEN_SHARE' | 'QUICK_ASSIST' | 'INSTALL_AGENT',
-  ) => {
-    try {
-      setRequestingRemote(mode);
-      const res = await api.post(`/rmm/devices/${deviceId}/request-remote-session`, {
-        mode,
-      });
-      const label =
-        mode === 'QUICK_ASSIST'
-          ? 'Windows Quick Assist'
-          : mode === 'INSTALL_AGENT'
-          ? 'RMM Agent Setup'
-          : 'Screen Snapshot / Share';
-      setBanner({
-        type: 'ok',
-        text: res.data?.notifiedUser
-          ? `Sent ${label} notification directly to the logged-in user.`
-          : `Queued ${label} request on the endpoint (no linked portal account email found).`,
-      });
-    } catch (err: any) {
-      setBanner({
-        type: 'err',
-        text: err?.response?.data?.message || 'Failed to send remote session request.',
-      });
-    } finally {
-      setRequestingRemote(null);
-    }
-  };
-
-  const handleDownloadRdp = async (device: any) => {
-    try {
-      setDownloadingRdp(true);
-      const res = await api.get(`/rmm/devices/${device.id}/rdp-file`, {
-        responseType: 'blob',
-      });
-      const blob = new Blob([res.data], { type: 'application/x-rdp' });
-      const url = window.URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      const safeName = String(device.hostname || device.displayName || 'remote-pc').replace(
-        /[^a-zA-Z0-9._-]/g,
-        '_',
-      );
-      link.download = `${safeName}.rdp`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.URL.revokeObjectURL(url);
-      setBanner({
-        type: 'ok',
-        text: `Downloaded ${safeName}.rdp — double-click it on Windows to connect via Remote Desktop (RDC).`,
-      });
-    } catch (err: any) {
-      setBanner({
-        type: 'err',
-        text: err?.response?.data?.message || 'Failed to generate .rdp file.',
-      });
-    } finally {
-      setDownloadingRdp(false);
     }
   };
 
@@ -1012,22 +848,6 @@ export function RmmPage() {
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
-            <form onSubmit={handleJoinByDeskId} className="flex items-center gap-1.5">
-              <input
-                type="text"
-                value={joinDeskIdInput}
-                onChange={(e) => setJoinDeskIdInput(e.target.value)}
-                placeholder="Join Desk ID..."
-                className="w-32 sm:w-36 bg-slate-900/90 border border-rose-500/40 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white placeholder:text-slate-400"
-              />
-              <Button
-                type="submit"
-                size="sm"
-                className="bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs"
-              >
-                <Monitor className="w-3.5 h-3.5 mr-1" /> Connect
-              </Button>
-            </form>
             <Button
               type="button"
               size="sm"
@@ -2755,145 +2575,6 @@ export function RmmPage() {
                 )}
               </div>
 
-              {/* Remote Desktop Control (RDC) & Live Troubleshooting */}
-              <div className="p-3.5 rounded-xl border border-sky-200 bg-sky-50/40 space-y-3">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-bold text-slate-900 flex items-center gap-1.5">
-                        <Monitor className="w-4 h-4 text-sky-600" />
-                        Remote Desktop (RDC) &amp; Troubleshooting
-                      </span>
-                      {selectedDevice.rdpInfo && (
-                        <span
-                          className={cn(
-                            'px-1.5 py-0.5 rounded text-[9px] font-bold border',
-                            selectedDevice.rdpInfo.rdpEnabled
-                              ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
-                              : 'bg-slate-200 text-slate-700 border-slate-300',
-                          )}
-                        >
-                          {selectedDevice.rdpInfo.rdpEnabled
-                            ? `RDP Enabled (Port ${selectedDevice.rdpInfo.rdpPort || 3389})`
-                            : 'RDP Disabled'}
-                        </span>
-                      )}
-                      {selectedDevice.monitorType === 'AGENT' && (
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-100 text-indigo-800 border border-indigo-200">
-                          Tray Icon: v{selectedDevice.agentVersion || '1.4.0'}
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-[11px] text-slate-600 mt-0.5">
-                      Connect via Windows RDC (`.rdp`), trigger Windows Quick Assist, request a live browser screen snapshot, or run remote diagnostics.
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-                    <Button
-                      type="button"
-                      size="sm"
-                      isLoading={requestingRemote === 'LIVE_RDC'}
-                      onClick={() => handleStartLiveAnyDesk(selectedDevice)}
-                      className="h-7 px-2.5 text-[11px] bg-rose-600 hover:bg-rose-700 text-white font-bold shadow-xs"
-                    >
-                      <Monitor className="w-3 h-3 mr-1" /> Connect Live (AnyDesk)
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      isLoading={downloadingRdp}
-                      onClick={() => handleDownloadRdp(selectedDevice)}
-                      className="h-7 px-2.5 text-[11px] bg-sky-600 hover:bg-sky-700 text-white font-semibold"
-                    >
-                      <Download className="w-3 h-3 mr-1" /> .rdp
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      isLoading={requestingRemote === 'QUICK_ASSIST'}
-                      onClick={() => handleRequestRemoteSession(selectedDevice.id, 'QUICK_ASSIST')}
-                      className="h-7 px-2.5 text-[11px] bg-white border-sky-300 text-sky-800 hover:bg-sky-50"
-                    >
-                      Quick Assist
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      isLoading={requestingRemote === 'SCREEN_SHARE'}
-                      onClick={() => handleRequestRemoteSession(selectedDevice.id, 'SCREEN_SHARE')}
-                      className="h-7 px-2.5 text-[11px] bg-white border-indigo-300 text-indigo-800 hover:bg-indigo-50"
-                    >
-                      Request Screen Share
-                    </Button>
-                  </div>
-                </div>
-
-                {/* 1-Click Remote Troubleshooting Presets (Native Windows Agent) */}
-                <div className="flex flex-wrap gap-1.5">
-                  {[
-                    { key: 'ENABLE_RDP', label: 'Enable RDP & Port 3389' },
-                    { key: 'NETWORK_DIAGNOSTICS', label: 'Network & DNS Diag' },
-                    { key: 'SERVICE_AND_EVENT_CHECK', label: 'Stopped Services & Errors' },
-                    { key: 'FLUSH_DNS_AND_RENEW', label: 'Flush DNS & Renew' },
-                    { key: 'LAUNCH_QUICK_ASSIST', label: 'Open Quick Assist on PC' },
-                  ].map((act) => (
-                    <Button
-                      key={act.key}
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      isLoading={runningTroubleshoot === act.key}
-                      onClick={() =>
-                        handleTroubleshootAction(selectedDevice.id, act.key, act.label)
-                      }
-                      className="h-7 px-2.5 text-[10px] font-semibold bg-white border-slate-200 hover:border-sky-400 hover:text-sky-800"
-                    >
-                      {act.label}
-                    </Button>
-                  ))}
-                </div>
-
-                {/* Latest User-Shared Browser Screen Snapshot */}
-                {(loadingSnapshot || screenSnapshot?.imageDataUrl) && (
-                  <div className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-2">
-                    <div className="flex items-center justify-between gap-2 text-[10px] text-slate-600">
-                      <span className="font-bold text-slate-800">
-                        Latest Troubleshooting Screen Snapshot
-                        {screenSnapshot?.capturedAt
-                          ? ` • ${formatTimeAgo(screenSnapshot.capturedAt)}`
-                          : ''}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => fetchDeviceSnapshot(selectedDevice.id)}
-                        className="text-sky-700 hover:underline font-semibold"
-                      >
-                        Refresh Snapshot
-                      </button>
-                    </div>
-                    {loadingSnapshot ? (
-                      <p className="text-[11px] text-slate-400">Loading snapshot...</p>
-                    ) : (
-                      <a
-                        href={screenSnapshot.imageDataUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="block overflow-hidden rounded-lg border border-slate-200"
-                      >
-                        <img
-                          src={screenSnapshot.imageDataUrl}
-                          alt="Remote user troubleshooting screen snapshot"
-                          className="w-full max-h-64 object-contain bg-slate-950"
-                        />
-                      </a>
-                    )}
-                  </div>
-                )}
-              </div>
-
               {/* MSP Remediation Workflow: Step 1 Remote Investigate -> Step 2 Authorized Cleanup */}
               <div className="p-3.5 rounded-xl border border-orange-200 bg-orange-50/40 space-y-3">
                 <div className="flex items-center justify-between flex-wrap gap-2">
@@ -3125,17 +2806,6 @@ export function RmmPage() {
             </div>
           </div>
         </div>
-      )}
-      {/* Active AnyDesk-Style Live Remote Desktop Viewer */}
-      {activeTechRdc && (
-        <AnyDeskRdcModal
-          sessionId={activeTechRdc.sessionId}
-          role="tech"
-          localName={user?.displayName || user?.email || 'IT Support'}
-          remoteLabel={activeTechRdc.remoteLabel}
-          deviceId={activeTechRdc.deviceId}
-          onClose={() => setActiveTechRdc(null)}
-        />
       )}
     </div>
   );
