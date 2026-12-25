@@ -125,11 +125,24 @@ function getStatusBadge(status?: string) {
   }
 }
 
+function metricNumber(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function hasUsageMetrics(device: any): boolean {
+  const metrics = device?.metrics || {};
+  return [metrics.cpuPercent, metrics.ramUsedPercent, metrics.diskUsedPercent].some(
+    (value) => metricNumber(value) !== null,
+  );
+}
+
 function MetricBar({ label, value }: { label: string; value?: number | null }) {
-  if (value === undefined || value === null || Number.isNaN(Number(value))) {
+  if (metricNumber(value) === null) {
     return (
       <div className="text-[10px] text-slate-400">
-        {label}: <span className="font-mono">—</span>
+        {label}: <span className="font-mono text-slate-500">Pending</span>
       </div>
     );
   }
@@ -145,6 +158,159 @@ function MetricBar({ label, value }: { label: string; value?: number | null }) {
       <div className="h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
         <div className={cn('h-full rounded-full transition-all', color)} style={{ width: `${pct}%` }} />
       </div>
+    </div>
+  );
+}
+
+function DeviceTelemetry({
+  device,
+  detailed = false,
+  onOpenAgentSetup,
+  className,
+}: {
+  device: any;
+  detailed?: boolean;
+  onOpenAgentSetup?: () => void;
+  className?: string;
+}) {
+  const metrics = device?.metrics || {};
+
+  if (hasUsageMetrics(device)) {
+    return (
+      <div className={cn('grid grid-cols-3 gap-2', detailed && 'gap-3', className)}>
+        <MetricBar label={detailed ? 'CPU Usage' : 'CPU'} value={metrics.cpuPercent} />
+        <MetricBar label={detailed ? 'RAM Usage' : 'RAM'} value={metrics.ramUsedPercent} />
+        <MetricBar label={detailed ? 'Disk Usage' : 'Disk'} value={metrics.diskUsedPercent} />
+      </div>
+    );
+  }
+
+  const isWebSession = device?.monitorType === 'WEB_SESSION';
+  const isAgent = device?.monitorType === 'AGENT';
+  const threads = metricNumber(metrics.hardwareConcurrency);
+  const ramTotal = metricNumber(device?.ramTotalGb) ?? metricNumber(metrics.deviceMemoryGb);
+  const storageUsed = metricNumber(metrics.storageUsageGb);
+  const storageQuota = metricNumber(metrics.storageQuotaGb);
+  const batteryLevel = metricNumber(metrics.batteryLevelPct);
+  const batteryCharging = metrics.batteryCharging === true;
+  const downlink = metricNumber(metrics.downlinkMbps);
+  const rtt = metricNumber(metrics.latencyMs);
+  const networkType = String(metrics.networkType || '').trim();
+  const screenResolution = String(device?.screenResolution || '').trim();
+  const timezone = String(device?.timezone || '').trim();
+
+  const networkSummary =
+    [
+      networkType ? networkType.toUpperCase() : '',
+      downlink !== null ? `${downlink} Mbps` : '',
+      rtt !== null ? `${rtt} ms RTT` : '',
+    ]
+      .filter(Boolean)
+      .join(' • ') || 'Not reported';
+  const storageSummary =
+    storageQuota !== null
+      ? `${storageUsed !== null ? `${storageUsed} / ` : ''}${storageQuota} GB`
+      : 'Not reported';
+  const batterySummary =
+    batteryLevel !== null
+      ? `${Math.round(batteryLevel)}%${batteryCharging ? ' (charging)' : ''}`
+      : 'Not reported';
+
+  return (
+    <div
+      className={cn(
+        'rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-2 space-y-1.5 text-[10px]',
+        className,
+      )}
+    >
+      <div className="flex items-center gap-1.5 font-bold text-slate-700">
+        {isWebSession ? (
+          <Globe className="w-3 h-3 text-sky-600 shrink-0" />
+        ) : isAgent ? (
+          <Clock className="w-3 h-3 text-amber-600 shrink-0" />
+        ) : (
+          <Activity className="w-3 h-3 text-slate-500 shrink-0" />
+        )}
+        <span>
+          {isWebSession
+            ? 'Web session only — agent telemetry pending'
+            : isAgent
+            ? 'Agent telemetry pending'
+            : 'Connectivity monitor only'}
+        </span>
+      </div>
+      <p className="text-slate-500 leading-relaxed">
+        {isWebSession
+          ? 'Browsers cannot read OS CPU, RAM or Disk usage. These metrics populate automatically once the RMM Agent checks in.'
+          : isAgent
+          ? 'CPU, RAM and Disk metrics have not been reported by the agent yet. They will appear on its next check-in.'
+          : 'HTTP / TCP / LAN monitors do not report OS utilization metrics.'}
+      </p>
+
+      {isWebSession && !detailed && (
+        <div className="flex flex-wrap gap-1.5 text-[9px] text-slate-600">
+          {threads !== null && (
+            <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono">
+              {threads} logical cores
+            </span>
+          )}
+          {ramTotal !== null && (
+            <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono">
+              {ramTotal} GB RAM detected
+            </span>
+          )}
+          {storageQuota !== null && (
+            <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono">
+              {storageUsed !== null ? `${storageUsed} / ` : ''}
+              {storageQuota} GB browser storage
+            </span>
+          )}
+        </div>
+      )}
+
+      {detailed && isWebSession && (
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1">
+          <div className="rounded-lg bg-white border border-slate-200 px-2.5 py-2">
+            <span className="text-[9px] uppercase font-bold text-slate-400 block">Logical CPU cores</span>
+            <strong className="text-slate-800">{threads !== null ? threads : 'Not reported'}</strong>
+          </div>
+          <div className="rounded-lg bg-white border border-slate-200 px-2.5 py-2">
+            <span className="text-[9px] uppercase font-bold text-slate-400 block">RAM detected</span>
+            <strong className="text-slate-800">
+              {ramTotal !== null ? `${ramTotal} GB` : 'Not reported'}
+            </strong>
+          </div>
+          <div className="rounded-lg bg-white border border-slate-200 px-2.5 py-2">
+            <span className="text-[9px] uppercase font-bold text-slate-400 block">Browser storage</span>
+            <strong className="text-slate-800">{storageSummary}</strong>
+          </div>
+          <div className="rounded-lg bg-white border border-slate-200 px-2.5 py-2">
+            <span className="text-[9px] uppercase font-bold text-slate-400 block">Network</span>
+            <strong className="text-slate-800">{networkSummary}</strong>
+          </div>
+          <div className="rounded-lg bg-white border border-slate-200 px-2.5 py-2">
+            <span className="text-[9px] uppercase font-bold text-slate-400 block">Battery</span>
+            <strong className="text-slate-800">{batterySummary}</strong>
+          </div>
+          <div className="rounded-lg bg-white border border-slate-200 px-2.5 py-2">
+            <span className="text-[9px] uppercase font-bold text-slate-400 block">Screen / Timezone</span>
+            <strong className="text-slate-800">
+              {screenResolution || 'Not reported'}
+              {timezone ? ` • ${timezone}` : ''}
+            </strong>
+          </div>
+        </div>
+      )}
+
+      {onOpenAgentSetup && isWebSession && (
+        <button
+          type="button"
+          onClick={onOpenAgentSetup}
+          className="inline-flex items-center gap-1 font-semibold text-[#d95314] hover:underline"
+        >
+          Open Agent Setup →
+        </button>
+      )}
     </div>
   );
 }
@@ -1162,11 +1328,7 @@ export function RmmPage() {
                           {getStatusBadge(d.status)}
                         </div>
 
-                        <div className="grid grid-cols-3 gap-2">
-                          <MetricBar label="CPU" value={d.metrics?.cpuPercent} />
-                          <MetricBar label="RAM" value={d.metrics?.ramUsedPercent} />
-                          <MetricBar label="Disk" value={d.metrics?.diskUsedPercent} />
-                        </div>
+                        <DeviceTelemetry device={d} />
 
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
                           <span className="flex items-center gap-1.5 flex-wrap">
@@ -1344,11 +1506,7 @@ export function RmmPage() {
                               </div>
                             </td>
                             <td className="py-3 px-3">
-                              <div className="grid grid-cols-3 gap-2 min-w-[240px]">
-                                <MetricBar label="CPU" value={d.metrics?.cpuPercent} />
-                                <MetricBar label="RAM" value={d.metrics?.ramUsedPercent} />
-                                <MetricBar label="Disk" value={d.metrics?.diskUsedPercent} />
-                              </div>
+                              <DeviceTelemetry device={d} className="min-w-[240px]" />
                               {typeof d.metrics?.diskFreeGb === 'number' && (
                                 <p className="text-[10px] text-slate-500 mt-1">
                                   Free space: <strong>{d.metrics.diskFreeGb} GB</strong>
@@ -2509,11 +2667,14 @@ export function RmmPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-3 p-3 rounded-xl border border-slate-200 bg-white">
-                <MetricBar label="CPU Usage" value={selectedDevice.metrics?.cpuPercent} />
-                <MetricBar label="RAM Usage" value={selectedDevice.metrics?.ramUsedPercent} />
-                <MetricBar label="Disk Usage" value={selectedDevice.metrics?.diskUsedPercent} />
-              </div>
+              <DeviceTelemetry
+                device={selectedDevice}
+                detailed
+                onOpenAgentSetup={() => {
+                  setSelectedDevice(null);
+                  setActiveTab('deploy');
+                }}
+              />
 
               {/* Hardware Defects & Windows System / User Errors */}
               {Array.isArray(selectedDevice.recentErrors) &&

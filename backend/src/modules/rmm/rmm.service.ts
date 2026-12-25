@@ -307,6 +307,17 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private hasUsageTelemetry(device: any): boolean {
+    const metrics = device?.metrics || {};
+    return [metrics.cpuPercent, metrics.ramUsedPercent, metrics.diskUsedPercent].some(
+      (value) =>
+        value !== undefined &&
+        value !== null &&
+        value !== '' &&
+        Number.isFinite(Number(value)),
+    );
+  }
+
   private computeHeartbeatStatus(
     device: any,
     settings: RmmSettings,
@@ -426,6 +437,12 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (device.lastSeenAt || device.lastProbedAt) {
+      if (device.monitorType === 'WEB_SESSION' && !this.hasUsageTelemetry(device)) {
+        return {
+          status: 'ONLINE',
+          reason: 'Online via IT Portal session — agent telemetry pending',
+        };
+      }
       return { status: 'ONLINE', reason: 'Healthy' };
     }
     return { status: device.status || 'UNKNOWN' };
@@ -451,6 +468,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         ...raw,
         status: computed.status,
         statusReason: computed.reason || raw.statusReason || '',
+        hasUsageTelemetry: this.hasUsageTelemetry(raw),
       };
     });
 

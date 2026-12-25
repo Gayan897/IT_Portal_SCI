@@ -4,7 +4,7 @@ The RMM tool now supports automatic enrollment without running PowerShell comman
 
 ## What is automatic already
 
-- **IT Portal login (`/api/rmm/session-checkin`)**: every successful portal login automatically creates/updates the device in RMM as `WEB_SESSION`. No install or script is needed for this record.
+- **IT Portal login (`/api/rmm/session-checkin`)**: every successful portal login automatically creates/updates the device in RMM as `WEB_SESSION`. No install or script is needed for this record. Browser sessions can only report browser/network metadata (logical cores, approximate RAM, storage quota, battery, network); OS-level CPU/RAM/Disk usage requires the native agent. The RMM console now labels these records clearly as **Web session only — agent telemetry pending** instead of showing blank metrics.
 
 ## Native agent auto-install on first Windows logon
 
