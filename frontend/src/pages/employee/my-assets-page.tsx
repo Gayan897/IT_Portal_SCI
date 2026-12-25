@@ -19,7 +19,7 @@ import {
   getDeviceTypeFieldConfig,
   getMobileOptionBadges,
 } from '../../data/asset-device-config';
-import { AgentDownloadCard } from '../../components/rmm/agent-download-card';
+//import { AgentDownloadCard } from '../../components/rmm/agent-download-card';
 
 export function MyAssetsPage() {
   const { user } = useAuthStore();
@@ -114,8 +114,8 @@ export function MyAssetsPage() {
                 type="button"
                 onClick={() => setViewLayout('table')}
                 className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-all flex items-center gap-1 ${viewLayout === 'table'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-300 hover:text-white'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-300 hover:text-white'
                   }`}
               >
                 <List className="w-3.5 h-3.5" />
@@ -125,8 +125,8 @@ export function MyAssetsPage() {
                 type="button"
                 onClick={() => setViewLayout('cards')}
                 className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-all flex items-center gap-1 ${viewLayout === 'cards'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-300 hover:text-white'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-300 hover:text-white'
                   }`}
               >
                 <LayoutGrid className="w-3.5 h-3.5" />

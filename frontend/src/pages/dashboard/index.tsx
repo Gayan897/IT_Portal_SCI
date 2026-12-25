@@ -50,7 +50,7 @@ import { useAuthStore } from '../../stores/auth.store';
 import { getDepartmentInfo } from '../../data/company-departments';
 import staffDirectoryData from '../../data/staff-directory.json';
 import { getHrOnboardingRole, isHrOnboardingAuthorized } from '../../data/hr-onboarding-config';
-import { AgentDownloadCard } from '../../components/rmm/agent-download-card';
+//import { AgentDownloadCard } from '../../components/rmm/agent-download-card';
 
 export function DashboardPage() {
   const { openTab } = useWorkspaceStore();
@@ -201,7 +201,7 @@ export function DashboardPage() {
         </div>
 
         {/* RMM Endpoint Monitoring Agent Download (HOD Self-Service) */}
-        <AgentDownloadCard theme="dark" />
+        {/*<AgentDownloadCard theme="dark" />*/}
 
         {/* HR Onboarding Authorization Card (Dilini - HOD HR) */}
         {canAccessHrOnboarding && (
@@ -769,7 +769,7 @@ export function DashboardPage() {
         </div>
 
         {/* RMM Endpoint Monitoring Agent Download (Employee Self-Service) */}
-        <AgentDownloadCard theme="light" />
+        {/*<AgentDownloadCard theme="light" />*/}
 
         {/* Quick Action Tiles */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -870,8 +870,8 @@ export function DashboardPage() {
                 employeeAssetRequests.some((r) => r.recommendation === 'Approved')
                   ? `${employeeAssetRequests.filter((r) => r.recommendation === 'Approved').length} Approved by HOD`
                   : employeeAssetRequests.length > 0
-                  ? `${employeeAssetRequests.filter((r) => !r.recommendation).length} Pending HOD Review`
-                  : 'Submit official form to HOD'
+                    ? `${employeeAssetRequests.filter((r) => !r.recommendation).length} Pending HOD Review`
+                    : 'Submit official form to HOD'
               }
               icon={ClipboardList}
               color="amber"
@@ -997,8 +997,8 @@ export function DashboardPage() {
           <div className="flex flex-wrap items-center gap-2 mb-1">
             <span
               className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${isSysAdmin
-                  ? 'bg-purple-950/80 border-purple-600 text-purple-300'
-                  : 'bg-blue-950/80 border-blue-600 text-blue-300'
+                ? 'bg-purple-950/80 border-purple-600 text-purple-300'
+                : 'bg-blue-950/80 border-blue-600 text-blue-300'
                 }`}
             >
               {isSysAdmin ? 'SYSADMIN MASTER CONSOLE' : 'IT OPERATIONS COMMAND'}

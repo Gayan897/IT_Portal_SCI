@@ -15,7 +15,7 @@ import { api } from '../../lib/api';
 import { useAuthStore } from '../../stores/auth.store';
 import { Button } from '../../components/ui/button';
 import { getMobileOptionBadges } from '../../data/asset-device-config';
-import { AgentDownloadCard } from '../../components/rmm/agent-download-card';
+//import { AgentDownloadCard } from '../../components/rmm/agent-download-card';
 
 export function HodDepartmentAssetsPage() {
   const { user } = useAuthStore();
@@ -293,8 +293,8 @@ export function HodDepartmentAssetsPage() {
             type="button"
             onClick={() => setScopeTab('all')}
             className={`px-3 py-1.5 rounded-md font-semibold transition-all ${scopeTab === 'all'
-                ? 'bg-slate-900 text-white shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+              ? 'bg-slate-900 text-white shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
               }`}
           >
             All Visible ({assets.length})
@@ -303,8 +303,8 @@ export function HodDepartmentAssetsPage() {
             type="button"
             onClick={() => setScopeTab('mine')}
             className={`px-3 py-1.5 rounded-md font-semibold transition-all ${scopeTab === 'mine'
-                ? 'bg-emerald-600 text-white shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+              ? 'bg-emerald-600 text-white shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
               }`}
           >
             Assigned to Me ({myHodAssetsCount})
@@ -313,8 +313,8 @@ export function HodDepartmentAssetsPage() {
             type="button"
             onClick={() => setScopeTab('team')}
             className={`px-3 py-1.5 rounded-md font-semibold transition-all ${scopeTab === 'team'
-                ? 'bg-amber-600 text-white shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+              ? 'bg-amber-600 text-white shadow-xs'
+              : 'text-slate-600 hover:text-slate-900'
               }`}
           >
             Department Team ({teamAssetsCount})
@@ -416,9 +416,8 @@ export function HodDepartmentAssetsPage() {
                     return (
                       <tr
                         key={asset.id}
-                        className={`hover:bg-amber-50/40 transition-colors ${
-                          isMine ? 'bg-emerald-50/20' : ''
-                        }`}
+                        className={`hover:bg-amber-50/40 transition-colors ${isMine ? 'bg-emerald-50/20' : ''
+                          }`}
                       >
                         <td className="py-2.5 px-3 font-mono font-bold text-blue-700 whitespace-nowrap sticky left-0 bg-white z-10 border-r border-slate-100">
                           {code}
