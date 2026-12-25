@@ -313,11 +313,36 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
   ): { status: RmmDeviceStatus; reason?: string } {
     const nowMs = Date.now();
     const lastSeenMs = device.lastSeenAt ? new Date(device.lastSeenAt).getTime() : 0;
+    const sessionLastSeenMs = device.sessionLastSeenAt
+      ? new Date(device.sessionLastSeenAt).getTime()
+      : 0;
+    const sessionOfflineAtMs = device.sessionOfflineAt
+      ? new Date(device.sessionOfflineAt).getTime()
+      : 0;
     const thresholdMs = settings.offlineThresholdMinutes * 60_000;
+    const hasActivePortalSession =
+      device.sessionOnline === true &&
+      sessionLastSeenMs > 0 &&
+      nowMs - sessionLastSeenMs <= thresholdMs &&
+      (!sessionOfflineAtMs || sessionOfflineAtMs < sessionLastSeenMs);
 
     if (device.monitorType === 'AGENT') {
-      if (!lastSeenMs) return { status: 'UNKNOWN' };
+      if (!lastSeenMs) {
+        if (hasActivePortalSession) {
+          return {
+            status: 'ONLINE',
+            reason: 'Online via active IT Portal session — waiting for agent heartbeat',
+          };
+        }
+        return { status: 'UNKNOWN' };
+      }
       if (nowMs - lastSeenMs > thresholdMs) {
+        if (hasActivePortalSession) {
+          return {
+            status: 'ONLINE',
+            reason: 'Online via active IT Portal session — agent heartbeat pending',
+          };
+        }
         return {
           status: 'OFFLINE',
           reason: `No agent heartbeat for > ${settings.offlineThresholdMinutes} min`,
@@ -2410,28 +2435,39 @@ if ($AgentFile) {
     const prev: any = existingDoc ? existingDoc.data() : {};
 
     if (isNativeAgent) {
-      await this.firebaseService.doc(this.DEVICES_COL, id).set(
-        {
-          sessionUid: sessionUid || prev.sessionUid || '',
-          sessionOnline: true,
-          sessionLastSeenAt: now,
-          sessionOfflineAt: null,
-          browserName,
-          assignedToName: prev.assignedToName || displayName,
-          assignedToEmail: prev.assignedToEmail || email,
-          ownerRole: prev.ownerRole || ownerRole,
-          company: prev.company || company,
-          department: prev.department || department,
-          updatedAt: now,
-        },
-        { merge: true },
+      const sessionPatch: any = {
+        sessionUid: sessionUid || prev.sessionUid || '',
+        sessionOnline: true,
+        sessionLastSeenAt: now,
+        sessionOfflineAt: null,
+        browserName,
+        assignedToName: prev.assignedToName || displayName,
+        assignedToEmail: prev.assignedToEmail || email,
+        ownerRole: prev.ownerRole || ownerRole,
+        company: prev.company || company,
+        department: prev.department || department,
+        updatedAt: now,
+      };
+      const rmmSettings = await this.getSettings();
+      const computed = this.computeHeartbeatStatus(
+        { ...prev, ...sessionPatch },
+        rmmSettings,
       );
+      sessionPatch.status = computed.status;
+      sessionPatch.statusReason = computed.reason || 'Healthy';
+
+      await this.firebaseService
+        .doc(this.DEVICES_COL, id)
+        .set(sessionPatch, { merge: true });
+      if (computed.status !== 'OFFLINE') {
+        await this.resolveDeviceAlerts(id, ['OFFLINE', 'PROBE_DOWN']);
+      }
 
       return {
         ok: true,
         mode: 'LINKED_NATIVE_AGENT',
         deviceId: id,
-        status: prev.status || 'ONLINE',
+        status: computed.status,
       };
     }
 
@@ -2585,9 +2621,13 @@ if ($AgentFile) {
 
     const targetDocs = snap.docs.filter((d) => {
       const data: any = d.data();
-      if (data.monitorType !== 'WEB_SESSION') return false;
+      const isWebSession = data.monitorType === 'WEB_SESSION';
+      const isAgent = data.monitorType === 'AGENT';
+      if (!isWebSession && !isAgent) return false;
       if (sessionUid && data.sessionUid === sessionUid) return true;
-      if (!sessionUid && email && norm(data.assignedToEmail) === email) return true;
+      if (!sessionUid && isWebSession && email && norm(data.assignedToEmail) === email) {
+        return true;
+      }
       return false;
     });
 
@@ -2597,9 +2637,37 @@ if ($AgentFile) {
 
     const now = new Date().toISOString();
     const reason = String(payload?.reason || 'User signed out / session disconnected').trim();
+    const settings = await this.getSettings();
 
     for (const docSnap of targetDocs) {
       const dev: any = { id: docSnap.id, ...(docSnap.data() as any) };
+
+      if (dev.monitorType === 'AGENT') {
+        const sessionPatch: any = {
+          sessionOnline: false,
+          sessionOfflineAt: now,
+          updatedAt: now,
+        };
+        const computed = this.computeHeartbeatStatus(
+          { ...dev, ...sessionPatch },
+          settings,
+        );
+        sessionPatch.status = computed.status;
+        sessionPatch.statusReason =
+          computed.reason || (computed.status === 'ONLINE' ? 'Healthy' : reason);
+        await docSnap.ref.set(sessionPatch, { merge: true });
+
+        if (payload?.triggerAlert && computed.status === 'OFFLINE') {
+          await this.ensureAlert(
+            { ...dev, ...sessionPatch, status: 'OFFLINE' },
+            'OFFLINE',
+            'CRITICAL',
+            `${dev.displayName || dev.hostname} went offline (${reason})`,
+          );
+        }
+        continue;
+      }
+
       await docSnap.ref.set(
         {
           sessionOnline: false,
