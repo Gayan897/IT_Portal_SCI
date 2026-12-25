@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+{/*import React, { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -193,9 +193,10 @@ export function AgentDownloadCard({
           </div>
         )}
       </div>
+      */}
 
-      {/* Modal: Quick Report PC Defect / Error to IT Admin */}
-      {showErrorModal && (
+{/* Modal: Quick Report PC Defect / Error to IT Admin */ }
+{/* {showErrorModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm">
           <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden text-slate-900">
             <div className="px-5 py-4 border-b border-slate-100 bg-rose-50/70 flex items-center justify-between">
@@ -293,4 +294,4 @@ export function AgentDownloadCard({
       )}
     </>
   );
-}
+}*/}
