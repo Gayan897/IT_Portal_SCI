@@ -2,14 +2,10 @@ import React, { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
-  Check,
   CheckCircle2,
-  Copy,
-  Download,
   Laptop,
   Send,
   ShieldCheck,
-  Terminal,
   X,
 } from 'lucide-react';
 import { api } from '../../lib/api';
@@ -36,8 +32,6 @@ export function AgentDownloadCard({
 }) {
   const { user } = useAuthStore();
   const [info, setInfo] = useState<SelfServiceInstallerInfo | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [copiedCmd, setCopiedCmd] = useState(false);
 
   // User Device Defect / Error Report Modal
   const [showErrorModal, setShowErrorModal] = useState(false);
@@ -52,15 +46,12 @@ export function AgentDownloadCard({
     let active = true;
     async function load() {
       try {
-        setLoading(true);
         const res = await api.get('/rmm/my-agent-installer');
         if (active && res.data) {
           setInfo(res.data);
         }
       } catch {
         // Ignore if user session is transitioning
-      } finally {
-        if (active) setLoading(false);
       }
     }
     load();
@@ -68,13 +59,6 @@ export function AgentDownloadCard({
       active = false;
     };
   }, [user?.id, user?.company, user?.departmentName]);
-
-  const handleCopyCommand = () => {
-    if (!info?.oneLineInstallCmd) return;
-    navigator.clipboard.writeText(info.oneLineInstallCmd);
-    setCopiedCmd(true);
-    setTimeout(() => setCopiedCmd(false), 2000);
-  };
 
   const handleSubmitError = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -168,86 +152,37 @@ export function AgentDownloadCard({
                   isDark ? 'text-slate-300' : 'text-slate-600',
                 )}
               >
-                Your portal login automatically connects your endpoint to IT RMM for live Online/Offline status &amp; hardware asset linking. Installing the Windows agent also adds a silent <strong>SCI RMM hidden taskbar icon (^)</strong> so you can verify live health anytime.
+                Your portal login automatically connects this endpoint to IT RMM (live Online/Offline status, hardware asset linking &amp; error reporting). IT deploys the background monitoring agent automatically at Windows logon — <strong>no PowerShell command or manual installer is needed on your PC</strong>.
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap shrink-0">
-            {loading || !info ? (
-              <span
-                className={cn(
-                  'text-xs font-medium px-3 py-2 rounded-xl border',
-                  isDark
-                    ? 'border-slate-700 text-slate-400'
-                    : 'border-slate-200 text-slate-500',
-                )}
-              >
-                Preparing installer...
-              </span>
-            ) : (
-              <>
-                <a
-                  href={info.batDownloadUrl}
-                  download="Install-SCI-RMM-Agent.bat"
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-[#F26522] hover:bg-[#d95314] text-white text-xs font-bold shadow-sm transition-colors"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Download Agent (.bat)</span>
-                </a>
+            <span
+              className={cn(
+                'inline-flex items-center gap-1.5 text-[11px] font-semibold px-3 py-2 rounded-xl border',
+                isDark
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-800',
+              )}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              Managed automatically by IT
+            </span>
 
-                <a
-                  href={info.ps1DownloadUrl}
-                  download="Install-SCI-RMM-Agent.ps1"
-                  className={cn(
-                    'inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-semibold border transition-colors',
-                    isDark
-                      ? 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
-                      : 'bg-white hover:bg-slate-50 border-slate-300 text-slate-700',
-                  )}
-                >
-                  <Terminal className="w-3.5 h-3.5" />
-                  <span>.ps1 Script</span>
-                </a>
-
-                <button
-                  type="button"
-                  onClick={handleCopyCommand}
-                  className={cn(
-                    'inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-semibold border transition-colors',
-                    isDark
-                      ? 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
-                      : 'bg-white hover:bg-slate-50 border-slate-300 text-slate-700',
-                  )}
-                >
-                  {copiedCmd ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-500" />
-                      <span>Copied Cmd</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>Copy PowerShell Cmd</span>
-                    </>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setShowErrorModal(true)}
-                  className={cn(
-                    'inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-semibold border transition-colors',
-                    isDark
-                      ? 'bg-rose-950/70 hover:bg-rose-900/70 border-rose-700/60 text-rose-200'
-                      : 'bg-rose-50 hover:bg-rose-100 border-rose-200 text-rose-700',
-                  )}
-                >
-                  <AlertTriangle className="w-3.5 h-3.5" />
-                  <span>Report PC Error / Defect</span>
-                </button>
-              </>
-            )}
+            <button
+              type="button"
+              onClick={() => setShowErrorModal(true)}
+              className={cn(
+                'inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-semibold border transition-colors',
+                isDark
+                  ? 'bg-rose-950/70 hover:bg-rose-900/70 border-rose-700/60 text-rose-200'
+                  : 'bg-rose-50 hover:bg-rose-100 border-rose-200 text-rose-700',
+              )}
+            >
+              <AlertTriangle className="w-3.5 h-3.5" />
+              <span>Report PC Error / Defect</span>
+            </button>
           </div>
         </div>
 

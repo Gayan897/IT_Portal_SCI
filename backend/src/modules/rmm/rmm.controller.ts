@@ -368,6 +368,83 @@ export class RmmController {
   }
 
   @Public()
+  @Get('agent/download/auto-deploy.ps1')
+  @ApiOperation({
+    summary:
+      'Download zero-touch logon auto-deploy script (installs/repairs the RMM agent automatically on first Windows logon; requires ?key=...)',
+  })
+  async downloadWindowsAutoDeployPs1(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Query('key') key?: string,
+    @Headers('x-rmm-key') headerKey?: string,
+    @Query('company') company?: string,
+    @Query('department') department?: string,
+    @Query('ownerRole') ownerRole?: string,
+  ) {
+    await this.rmmService.validateAgentKey(key || headerKey);
+    const script = await this.rmmService.buildWindowsAutoDeployScript(this.resolveOrigin(req), {
+      company,
+      department,
+      ownerRole,
+    });
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="SCI-RMM-AutoDeploy.ps1"');
+    return res.send(script);
+  }
+
+  @Public()
+  @Get('agent/download/auto-deploy.cmd')
+  @ApiOperation({
+    summary:
+      'Download zero-touch Windows launcher (.cmd) for Group Policy Startup/Logon Script or Intune (requires ?key=...)',
+  })
+  async downloadWindowsAutoDeployCmd(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Query('key') key?: string,
+    @Headers('x-rmm-key') headerKey?: string,
+    @Query('company') company?: string,
+    @Query('department') department?: string,
+    @Query('ownerRole') ownerRole?: string,
+  ) {
+    await this.rmmService.validateAgentKey(key || headerKey);
+    const cmd = await this.rmmService.buildWindowsAutoDeployCmdScript(this.resolveOrigin(req), {
+      company,
+      department,
+      ownerRole,
+    });
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', 'attachment; filename="SCI-RMM-AutoDeploy.cmd"');
+    return res.send(cmd);
+  }
+
+  @Public()
+  @Get('agent/download/setup-domain-gpo.ps1')
+  @ApiOperation({
+    summary:
+      'Download one-time Active Directory GPO setup script to auto-deploy the RMM agent to all domain computers (requires ?key=...)',
+  })
+  async downloadWindowsDomainGpoSetupPs1(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Query('key') key?: string,
+    @Headers('x-rmm-key') headerKey?: string,
+    @Query('company') company?: string,
+    @Query('department') department?: string,
+    @Query('ownerRole') ownerRole?: string,
+  ) {
+    await this.rmmService.validateAgentKey(key || headerKey);
+    const script = await this.rmmService.buildWindowsDomainGpoSetupScript(
+      this.resolveOrigin(req),
+      { company, department, ownerRole },
+    );
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="Setup-SCI-RMM-DomainGPO.ps1"');
+    return res.send(script);
+  }
+
+  @Public()
   @Post('agent/checkin')
   @ApiOperation({ summary: 'Public endpoint for installed RMM agents to push telemetry & pull commands' })
   async agentCheckin(@Headers('x-rmm-key') key: string, @Body() body: any) {

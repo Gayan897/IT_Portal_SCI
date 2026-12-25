@@ -3285,6 +3285,223 @@ Write-Host "SCI RMM Agent v1.4.0 installed silently! Check your taskbar hidden i
     return params.toString();
   }
 
+  async buildWindowsAutoDeployScript(
+    serverOrigin: string,
+    opts?: {
+      company?: string;
+      department?: string;
+      ownerRole?: string;
+    },
+  ): Promise<string> {
+    const settings = await this.getSettings();
+    const base = serverOrigin.replace(/\/+$/, '');
+    const key = settings.enrollmentKey;
+    const qs = this.buildInstallerQueryString(key, opts);
+    const installerUrl = `${base}/api/rmm/agent/download/install-agent.ps1?${qs}`.replace(/'/g, "''");
+
+    return `# Steradian Capital RMM - Zero-Touch Auto-Deploy on Windows Logon v1.4.0
+# Deploy ONCE via Group Policy Startup/Logon Script, Intune, or a domain login script.
+# Runs silently at every Windows logon and is fully idempotent:
+#   - Installs the RMM agent automatically on first logon if missing
+#   - Repairs the agent if the enrollment key changed or files are missing
+#   - Refreshes the agent automatically when a newer version is required
+$ErrorActionPreference = "SilentlyContinue"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$RequiredAgentVersion = "1.4.0"
+$EnrollmentKey        = "${key}"
+$InstallerUrl         = "${installerUrl}"
+$TaskName             = "SCI-RMM-Agent"
+
+$Force     = ($args -contains "-Force" -or $args -contains "--force")
+$CheckOnly = ($args -contains "-CheckOnly" -or $args -contains "--check")
+
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$MachineDir = "C:\\ProgramData\\SCI-RMM"
+$UserDir    = Join-Path $env:LOCALAPPDATA "SCI-RMM"
+$InstallDir = if ($IsAdmin) { $MachineDir } else { $UserDir }
+$AgentFile  = Join-Path $InstallDir "sci-rmm-agent.ps1"
+$LogFile    = Join-Path $InstallDir "auto-deploy.log"
+
+function Write-RmmDeployLog {
+  param([string]$Message)
+  try {
+    $dir = Split-Path -Parent $LogFile
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $line = "{0} [{1}] {2}" -f (Get-Date).ToString("yyyy-MM-dd HH:mm:ss"), $env:USERNAME, $Message
+    Add-Content -Path $LogFile -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+  } catch {}
+}
+
+function Get-RmmAgentState {
+  param([string]$Path)
+  $state = @{ Exists = $false; Version = ""; KeyMatches = $false }
+  if (-not (Test-Path $Path)) { return $state }
+  try {
+    $text = [System.IO.File]::ReadAllText($Path)
+    $state.Exists = $true
+    if ($text -match 'Agent v(\\d+\\.\\d+\\.\\d+)') { $state.Version = $Matches[1] }
+    $state.KeyMatches = $text.Contains($EnrollmentKey)
+  } catch {}
+  return $state
+}
+
+function Test-RmmAgentTask {
+  try {
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) { return $true }
+  } catch {}
+  try {
+    & schtasks.exe /Query /TN $TaskName *> $null
+    if ($LASTEXITCODE -eq 0) { return $true }
+  } catch {}
+  return $false
+}
+
+# 1) Machine-wide agent installed by SYSTEM/admin covers every user on the device.
+$machineAgentPath = Join-Path $MachineDir "sci-rmm-agent.ps1"
+$machineState     = Get-RmmAgentState -Path $machineAgentPath
+$machineHealthy   = $machineState.Exists -and $machineState.KeyMatches -and ($machineState.Version -eq $RequiredAgentVersion) -and (Test-RmmAgentTask)
+
+# 2) Current install scope (per-user for non-admin users).
+$currentState   = Get-RmmAgentState -Path $AgentFile
+$currentHealthy = $currentState.Exists -and $currentState.KeyMatches -and ($currentState.Version -eq $RequiredAgentVersion) -and (Test-RmmAgentTask)
+$needsInstall   = (-not $currentHealthy) -and (-not $machineHealthy)
+
+if ($CheckOnly) {
+  [PSCustomObject]@{
+    hostname        = $env:COMPUTERNAME
+    username        = $env:USERNAME
+    isAdmin         = $IsAdmin
+    requiredVersion = $RequiredAgentVersion
+    installDir      = $InstallDir
+    agentInstalled  = $currentState.Exists
+    agentVersion    = $currentState.Version
+    keyMatches      = $currentState.KeyMatches
+    taskRegistered  = (Test-RmmAgentTask)
+    machineWide     = $machineHealthy
+    needsInstall    = $needsInstall
+  } | ConvertTo-Json -Compress
+  exit 0
+}
+
+if (-not $Force -and -not $needsInstall) {
+  exit 0
+}
+
+Write-RmmDeployLog ("Auto-deploy starting (admin=" + $IsAdmin + ", existingVersion=" + $currentState.Version + ", keyMatches=" + $currentState.KeyMatches + ")")
+
+for ($attempt = 1; $attempt -le 3; $attempt++) {
+  try {
+    $web = Invoke-WebRequest -Uri $InstallerUrl -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+    $installer = [string]$web.Content
+    if (-not $installer -or $installer.Length -lt 200) { throw "Installer download failed or empty" }
+    Invoke-Expression $installer
+    $after = Get-RmmAgentState -Path $AgentFile
+    if (-not $after.Exists) { throw "Agent file was not installed at $AgentFile" }
+    if (-not $after.KeyMatches) { throw "Installed agent does not contain the current enrollment key" }
+    if ($after.Version -ne $RequiredAgentVersion) { throw "Installed agent version is '$($after.Version)', expected $RequiredAgentVersion" }
+    if (-not (Test-RmmAgentTask)) { throw "Scheduled task $TaskName was not registered" }
+    Write-RmmDeployLog ("SUCCESS: SCI RMM Agent v" + $after.Version + " installed for " + $env:USERNAME)
+    exit 0
+  } catch {
+    Write-RmmDeployLog ("Attempt " + $attempt + " failed: " + $_.Exception.Message)
+    Start-Sleep -Seconds (2 * $attempt)
+  }
+}
+
+Write-RmmDeployLog "FAILED: unable to install RMM agent after 3 attempts"
+exit 1`;
+  }
+
+  async buildWindowsAutoDeployCmdScript(
+    serverOrigin: string,
+    opts?: {
+      company?: string;
+      department?: string;
+      ownerRole?: string;
+    },
+  ): Promise<string> {
+    const settings = await this.getSettings();
+    const base = serverOrigin.replace(/\/+$/, '');
+    const qs = this.buildInstallerQueryString(settings.enrollmentKey, opts);
+    const autoDeployUrl = `${base}/api/rmm/agent/download/auto-deploy.ps1?${qs}`.replace(/'/g, "''");
+
+    return [
+      '@echo off',
+      'setlocal',
+      'REM Steradian Capital RMM - Zero-Touch Auto-Deploy Launcher',
+      'REM Attach this file as a Group Policy Startup/Logon Script or Intune script ONCE.',
+      'REM It runs hidden, downloads the live auto-deploy script, and exits silently.',
+      `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $p = Join-Path $env:TEMP 'SCI-RMM-AutoDeploy.ps1'; Invoke-WebRequest -Uri '${autoDeployUrl}' -UseBasicParsing -OutFile $p; Invoke-Expression (Get-Content -Path $p -Raw -Encoding UTF8); Remove-Item $p -Force -ErrorAction SilentlyContinue } catch { }"`,
+      'exit /b 0',
+    ].join('\r\n');
+  }
+
+  async buildWindowsDomainGpoSetupScript(
+    serverOrigin: string,
+    opts?: {
+      company?: string;
+      department?: string;
+      ownerRole?: string;
+    },
+  ): Promise<string> {
+    const settings = await this.getSettings();
+    const base = serverOrigin.replace(/\/+$/, '');
+    const qs = this.buildInstallerQueryString(settings.enrollmentKey, opts);
+    const autoDeployUrl = `${base}/api/rmm/agent/download/auto-deploy.ps1?${qs}`;
+    const runCommand = `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm '${autoDeployUrl}' | iex } catch {}"`.replace(
+      /'/g,
+      "''",
+    );
+
+    return `# Steradian Capital RMM - One-Time Active Directory GPO Auto-Deploy Setup
+# Run ONCE as Domain Admin on a domain controller or admin workstation with RSAT Group Policy tools.
+# Creates/updates a GPO linked at the domain root so every domain computer automatically installs
+# the RMM agent on the first Windows logon. No commands are needed on individual endpoints.
+$ErrorActionPreference = "Stop"
+$GpoName    = "SCI-RMM Zero-Touch Auto-Deploy"
+$ValueName  = "SCI-RMM-AutoDeploy"
+$RunCommand = '${runCommand}'
+
+try {
+  Import-Module GroupPolicy -ErrorAction Stop
+} catch {
+  Write-Error "Group Policy RSAT module (GroupPolicy) is not installed on this computer."
+  exit 1
+}
+
+if (-not (Get-GPO -Name $GpoName -ErrorAction SilentlyContinue)) {
+  New-GPO -Name $GpoName -Comment "Auto-installs and self-repairs the SCI RMM endpoint agent after Windows logon." | Out-Null
+  Write-Host "[OK] Created GPO: $GpoName"
+} else {
+  Write-Host "[OK] Updating existing GPO: $GpoName"
+}
+
+Set-GPRegistryValue -Name $GpoName -Key "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -ValueName $ValueName -Type String -Value $RunCommand | Out-Null
+Write-Host "[OK] Configured silent logon auto-deploy bootstrap in the GPO."
+
+try {
+  Add-Type -AssemblyName System.DirectoryServices
+  $domain = [System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain()
+  $domainDn = ($domain.Name.Split(".") | ForEach-Object { "DC=$_" }) -join ","
+  $existingLink = @(Get-GPInheritance -Target $domainDn).GpoLinks | Where-Object { $_.DisplayName -eq $GpoName } | Select-Object -First 1
+  if (-not $existingLink) {
+    New-GPLink -Name $GpoName -Target $domainDn -LinkEnabled Yes | Out-Null
+    Write-Host "[OK] Linked GPO at domain root ($domainDn)."
+  } else {
+    Write-Host "[OK] GPO is already linked at domain root ($domainDn)."
+  }
+} catch {
+  Write-Warning ("GPO saved, but automatic domain linking failed: " + $_.Exception.Message)
+  Write-Warning "Open Group Policy Management Console and link '$GpoName' to your domain root."
+}
+
+Write-Host ""
+Write-Host "DONE. Every domain computer will automatically install the SCI RMM agent on the next user logon."
+Write-Host "It also re-checks on every logon and repairs/reinstalls the agent automatically if missing or outdated."
+Write-Host "Verify on a test client by signing out/in, then open RMM Console -> Devices."`;
+  }
+
   async buildWindowsBatInstaller(
     serverOrigin: string,
     opts?: {
@@ -3435,6 +3652,9 @@ curl -sS -X POST "$SERVER_URL" \\
       networkScanUrl: `${base}/api/rmm/agent/network-scan`,
       installerDownloadUrl: `${base}/api/rmm/agent/download/install-agent.ps1?key=${key}`,
       batInstallerDownloadUrl: `${base}/api/rmm/agent/download/install-agent.bat?key=${key}`,
+      autoDeployPs1DownloadUrl: `${base}/api/rmm/agent/download/auto-deploy.ps1?key=${key}`,
+      autoDeployCmdDownloadUrl: `${base}/api/rmm/agent/download/auto-deploy.cmd?key=${key}`,
+      domainGpoSetupDownloadUrl: `${base}/api/rmm/agent/download/setup-domain-gpo.ps1?key=${key}`,
       oneLineInstallCmd,
       windowsInstallerPs1,
       uninstallPs1,

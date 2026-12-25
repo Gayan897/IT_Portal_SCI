@@ -663,27 +663,49 @@ export function RmmPage() {
   const buildFleetInstallerUrls = () => {
     const baseUrl = scripts?.installerDownloadUrl || '';
     const batBaseUrl = scripts?.batInstallerDownloadUrl || '';
-    if (!baseUrl) return { downloadUrl: '', batDownloadUrl: '', oneLineCmd: '' };
+    const autoPs1BaseUrl = scripts?.autoDeployPs1DownloadUrl || '';
+    const autoCmdBaseUrl = scripts?.autoDeployCmdDownloadUrl || '';
+    const domainGpoBaseUrl = scripts?.domainGpoSetupDownloadUrl || '';
+    if (!baseUrl) {
+      return {
+        downloadUrl: '',
+        batDownloadUrl: '',
+        oneLineCmd: '',
+        autoDeployPs1Url: '',
+        autoDeployCmdUrl: '',
+        domainGpoUrl: '',
+      };
+    }
     const params = new URLSearchParams();
     if (deployCompany) params.set('company', deployCompany);
     if (deployDepartment.trim()) params.set('department', deployDepartment.trim());
     if (deployRole) params.set('ownerRole', deployRole);
     const qs = params.toString();
-    const joinChar = baseUrl.includes('?') ? '&' : '?';
-    const downloadUrl = qs ? `${baseUrl}${joinChar}${qs}` : baseUrl;
-    const batDownloadUrl = batBaseUrl
-      ? qs
-        ? `${batBaseUrl}${batBaseUrl.includes('?') ? '&' : '?'}${qs}`
-        : batBaseUrl
-      : '';
+    const appendQs = (url: string) => {
+      if (!url) return '';
+      if (!qs) return url;
+      return url + (url.includes('?') ? '&' : '?') + qs;
+    };
+    const downloadUrl = appendQs(baseUrl);
+    const batDownloadUrl = appendQs(batBaseUrl);
     const oneLineCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm '${downloadUrl}' | iex"`;
-    return { downloadUrl, batDownloadUrl, oneLineCmd };
+    return {
+      downloadUrl,
+      batDownloadUrl,
+      oneLineCmd,
+      autoDeployPs1Url: appendQs(autoPs1BaseUrl),
+      autoDeployCmdUrl: appendQs(autoCmdBaseUrl),
+      domainGpoUrl: appendQs(domainGpoBaseUrl),
+    };
   };
 
   const {
     downloadUrl: fleetDownloadUrl,
     batDownloadUrl: fleetBatDownloadUrl,
     oneLineCmd: fleetOneLineCmd,
+    autoDeployPs1Url: fleetAutoDeployPs1Url,
+    autoDeployCmdUrl: fleetAutoDeployCmdUrl,
+    domainGpoUrl: fleetDomainGpoUrl,
   } = buildFleetInstallerUrls();
 
   const softwareAnalytics = useMemo(() => {
@@ -1831,54 +1853,49 @@ export function RmmPage() {
       {/* TAB 3: AGENT & SPICEWORKS LAN SCANNER DEPLOYMENT */}
       {activeTab === 'deploy' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          {/* Card 0: One-Click Silent Fleet Installer for Employee & HOD Laptops/PCs */}
-          <Card className="lg:col-span-2 shadow-sm border-orange-200 bg-gradient-to-br from-orange-50/70 via-white to-slate-50">
-            <CardHeader className="py-3.5 border-b border-orange-200/70 bg-orange-50/90 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          {/* Card 0: Zero-Touch Auto-Deploy on First Login (no per-device PowerShell commands) */}
+          <Card className="lg:col-span-2 shadow-sm border-emerald-200 bg-gradient-to-br from-emerald-50/70 via-white to-orange-50/60">
+            <CardHeader className="py-3.5 border-b border-emerald-200/70 bg-emerald-50/80 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div>
                 <CardTitle className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-2">
-                  <UserCheck className="w-4 h-4 text-[#F26522]" />
-                  <span>Employee &amp; HOD Persistent Agent Rollout (100+ Laptops / PCs)</span>
+                  <Sparkles className="w-4 h-4 text-emerald-600" />
+                  <span>Zero-Touch Auto-Deploy on First Login (No Commands on Devices)</span>
                 </CardTitle>
-                <p className="text-[11px] text-slate-600 mt-0.5">
-                  Installs a background Scheduled Task (`SCI-RMM-Agent`) at <code>C:\ProgramData\SCI-RMM</code> running every 60 seconds, auto-matching IT Assets, Employee/HOD users, and per-drive disk space.
+                <p className="text-[11px] text-slate-600 mt-1 max-w-3xl leading-relaxed">
+                  Portal login auto-enrollment is already active: every successful IT Portal login registers the device in RMM automatically. For full native telemetry (CPU, RAM, Disk, Software Inventory &amp; Remote Commands), publish the auto-deploy launcher once through Group Policy — each Windows PC then installs and self-repairs the agent silently after the user logs in.
                 </p>
               </div>
-              <div className="flex items-center gap-2 flex-wrap">
-                {fleetBatDownloadUrl && (
+              <div className="flex items-center gap-2 flex-wrap shrink-0">
+                {fleetAutoDeployCmdUrl && (
                   <a
-                    href={fleetBatDownloadUrl}
-                    download="Install-SCI-RMM-Agent.bat"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F26522] hover:bg-[#d95314] text-white text-xs font-semibold shadow-xs"
+                    href={fleetAutoDeployCmdUrl}
+                    download="SCI-RMM-AutoDeploy.cmd"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs"
                   >
-                    <Download className="w-3.5 h-3.5" /> Download .bat (1-Click)
+                    <Download className="w-3.5 h-3.5" /> Auto-Deploy Launcher (.cmd)
                   </a>
                 )}
-                {fleetDownloadUrl && (
+                {fleetAutoDeployPs1Url && (
                   <a
-                    href={fleetDownloadUrl}
-                    download="Install-SCI-RMM-Agent.ps1"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold shadow-xs"
+                    href={fleetAutoDeployPs1Url}
+                    download="SCI-RMM-AutoDeploy.ps1"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold shadow-xs"
                   >
-                    <Download className="w-3.5 h-3.5" /> Download .ps1
+                    <Download className="w-3.5 h-3.5" /> Auto-Deploy Script (.ps1)
                   </a>
                 )}
-                {scripts?.uninstallPs1 && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => handleCopy('uninstall', scripts.uninstallPs1)}
-                    className="text-xs"
+                {fleetDomainGpoUrl && (
+                  <a
+                    href={fleetDomainGpoUrl}
+                    download="Setup-SCI-RMM-DomainGPO.ps1"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 text-xs font-semibold shadow-xs"
                   >
-                    {copiedScriptKey === 'uninstall' ? (
-                      <><Check className="w-3.5 h-3.5 mr-1 text-emerald-600" /> Copied Uninstall</>
-                    ) : (
-                      <><Copy className="w-3.5 h-3.5 mr-1" /> Copy Uninstall Script</>
-                    )}
-                  </Button>
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" /> One-Time Domain GPO Setup
+                  </a>
                 )}
               </div>
             </CardHeader>
-            <CardContent className="p-4 space-y-3 text-xs">
+            <CardContent className="p-4 space-y-4 text-xs">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
@@ -1934,30 +1951,117 @@ export function RmmPage() {
                 </div>
               </div>
 
-              <div className="p-3 rounded-xl bg-slate-950 text-slate-100 space-y-2">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <span className="text-[11px] font-bold text-orange-300">
-                    1-Line Silent PowerShell / GPO / Intune Deploy Command (Run as Administrator)
-                  </span>
-                  {fleetOneLineCmd && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => handleCopy('oneline', fleetOneLineCmd)}
-                      className="h-7 px-2.5 text-[11px] bg-slate-900 border-slate-700 text-white hover:bg-slate-800"
-                    >
-                      {copiedScriptKey === 'oneline' ? (
-                        <><Check className="w-3 h-3 mr-1 text-emerald-400" /> Copied Command</>
-                      ) : (
-                        <><Copy className="w-3 h-3 mr-1" /> Copy 1-Line Command</>
-                      )}
-                    </Button>
-                  )}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="rounded-xl border border-emerald-200 bg-white p-3 space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-emerald-800 font-bold text-[11px]">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                    1. Portal Login (Active Now)
+                  </div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    Any user login on the IT Portal automatically registers / refreshes the device in RMM with zero installs and zero scripts.
+                  </p>
                 </div>
-                <pre className="text-[11px] font-mono text-emerald-300 overflow-x-auto whitespace-pre-wrap break-all">
-                  {fleetOneLineCmd || 'Loading silent rollout command...'}
-                </pre>
+                <div className="rounded-xl border border-emerald-200 bg-white p-3 space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-emerald-800 font-bold text-[11px]">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                    2. Enable Once in Group Policy
+                  </div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    <strong>Option A (Recommended):</strong> GPMC → Computer Configuration → Policies → Windows Settings → Scripts (Startup/Shutdown) → Startup → Add → select <code className="px-1 rounded bg-slate-100">SCI-RMM-AutoDeploy.cmd</code>.
+                    <br />
+                    <strong>Option B (Automated):</strong> Run <code className="px-1 rounded bg-slate-100">Setup-SCI-RMM-DomainGPO.ps1</code> once as Domain Admin — it creates and links the GPO for all domain computers.
+                  </p>
+                </div>
+                <div className="rounded-xl border border-emerald-200 bg-white p-3 space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-emerald-800 font-bold text-[11px]">
+                    <Activity className="w-3.5 h-3.5 text-emerald-600" />
+                    3. First Windows Logon = Automatic RMM
+                  </div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    The launcher runs hidden at logon, installs the agent as SYSTEM/admin (or per-user if non-admin), verifies the current enrollment key &amp; version, and self-repairs on later logons. Appears under RMM → Devices within 60 seconds.
+                  </p>
+                </div>
               </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="font-semibold text-slate-700">Also works with:</span>
+                <span>Intune / SCCM Platform Script</span>
+                <span>•</span>
+                <span>AD Logon Script (SYSVOL)</span>
+                <span>•</span>
+                <span>Windows Imaging / <code>unattend.xml</code> FirstLogonCommands</span>
+                <span>•</span>
+                <span>The launcher is idempotent, self-updating, and logs to <code>auto-deploy.log</code>.</span>
+              </div>
+
+              <details className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2">
+                <summary className="cursor-pointer text-[11px] font-semibold text-slate-700 select-none">
+                  Manual standalone install (optional — for a single PC only; not required for fleet auto-deploy)
+                </summary>
+                <div className="pt-3 space-y-3">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {fleetBatDownloadUrl && (
+                      <a
+                        href={fleetBatDownloadUrl}
+                        download="Install-SCI-RMM-Agent.bat"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F26522] hover:bg-[#d95314] text-white text-xs font-semibold shadow-xs"
+                      >
+                        <Download className="w-3.5 h-3.5" /> Download 1-Click .bat
+                      </a>
+                    )}
+                    {fleetDownloadUrl && (
+                      <a
+                        href={fleetDownloadUrl}
+                        download="Install-SCI-RMM-Agent.ps1"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold shadow-xs"
+                      >
+                        <Download className="w-3.5 h-3.5" /> Download .ps1
+                      </a>
+                    )}
+                    {scripts?.uninstallPs1 && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleCopy('uninstall', scripts.uninstallPs1)}
+                        className="text-xs"
+                      >
+                        {copiedScriptKey === 'uninstall' ? (
+                          <><Check className="w-3.5 h-3.5 mr-1 text-emerald-600" /> Copied Uninstall</>
+                        ) : (
+                          <><Copy className="w-3.5 h-3.5 mr-1" /> Copy Uninstall Script</>
+                        )}
+                      </Button>
+                    )}
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-950 text-slate-100 space-y-2">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-[11px] font-bold text-orange-300">
+                        Manual / GPO PowerShell Deploy Command (Only if not using auto-deploy)
+                      </span>
+                      {fleetOneLineCmd && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => handleCopy('oneline', fleetOneLineCmd)}
+                          className="h-7 px-2.5 text-[11px] bg-slate-900 border-slate-700 text-white hover:bg-slate-800"
+                        >
+                          {copiedScriptKey === 'oneline' ? (
+                            <><Check className="w-3 h-3 mr-1 text-emerald-400" /> Copied Command</>
+                          ) : (
+                            <><Copy className="w-3 h-3 mr-1" /> Copy 1-Line Command</>
+                          )}
+                        </Button>
+                      )}
+                    </div>
+                    <pre className="text-[11px] font-mono text-emerald-300 overflow-x-auto whitespace-pre-wrap break-all">
+                      {fleetOneLineCmd || 'Loading command...'}
+                    </pre>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Installs the background Scheduled Task (<code>SCI-RMM-Agent</code>) under <code>C:\ProgramData\SCI-RMM</code> (or <code>%LOCALAPPDATA%\SCI-RMM</code>) and auto-matches IT Assets, Staff Directory users, and per-drive disk space.
+                  </p>
+                </div>
+              </details>
             </CardContent>
           </Card>
 
