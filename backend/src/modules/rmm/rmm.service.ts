@@ -2241,7 +2241,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       payload?.portalOrigin ||
         prev.portalOrigin ||
         process.env.PUBLIC_PORTAL_URL ||
-        'https://itportalsci-production.up.railway.app',
+        'https://itsm-sci.up.railway.app',
     );
     const trayScript = this.buildWindowsTrayScript(trayOrigin);
     const silentFixScript = `$TaskName = "SCI-RMM-Agent"

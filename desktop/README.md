@@ -4,7 +4,7 @@ Installable Windows desktop app for the SCI ITSM & Service Desk portal.
 
 Built with [Tauri v2](https://v2.tauri.app/). The app is a lightweight native shell around the hosted portal:
 
-- Opens the hosted portal at `https://itportalsci-production.up.railway.app`
+- Opens the hosted portal at `https://itsm-sci.up.railway.app`
 - Lives in the Windows system tray. Closing the window hides it to the tray; use **Quit SCI ITSM** in the tray menu to exit.
 - Remembers your choice in the tray for **Launch at Startup** (enabled automatically on first packaged launch).
 - Checks for signed updates at startup and from the tray menu (**Check for Updates...**).
@@ -57,7 +57,7 @@ Copy `.env.example` to `.env.local` to override build settings locally. Environm
 
 | Variable | Purpose |
 | --- | --- |
-| `SCI_PORTAL_URL` | Portal URL embedded into the app at build time. Defaults to `https://itportalsci-production.up.railway.app`. It can also be overridden at runtime with the same environment variable. |
+| `SCI_PORTAL_URL` | Portal URL embedded into the app at build time. Defaults to `https://itsm-sci.up.railway.app`. It can also be overridden at runtime with the same environment variable. |
 | `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PATH` | Updater signing private key (never commit this). |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Password for the updater private key, if one was set. |
 

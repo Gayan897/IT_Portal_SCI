@@ -15,7 +15,7 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 use url::Url;
 
-const DEFAULT_PORTAL_URL: &str = "https://itportalsci-production.up.railway.app";
+const DEFAULT_PORTAL_URL: &str = "https://itsm-sci.up.railway.app";
 const MAIN_WINDOW_LABEL: &str = "main";
 const TRAY_ID: &str = "main-tray";
 const MENU_SHOW: &str = "show";
