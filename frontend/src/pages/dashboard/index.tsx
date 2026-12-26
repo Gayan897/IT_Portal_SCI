@@ -769,7 +769,7 @@ export function DashboardPage() {
         </div>
 
         {/* RMM Endpoint Monitoring Agent Download (Employee Self-Service) */}
-        *<AgentDownloadCard theme="light" />
+        <AgentDownloadCard theme="light" />
 
         {/* Quick Action Tiles */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

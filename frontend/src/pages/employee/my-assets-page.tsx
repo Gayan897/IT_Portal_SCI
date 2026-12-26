@@ -19,7 +19,7 @@ import {
   getDeviceTypeFieldConfig,
   getMobileOptionBadges,
 } from '../../data/asset-device-config';
-//import { AgentDownloadCard } from '../../components/rmm/agent-download-card';
+import { AgentDownloadCard } from '../../components/rmm/agent-download-card';
 
 export function MyAssetsPage() {
   const { user } = useAuthStore();
