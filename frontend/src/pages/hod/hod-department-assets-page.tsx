@@ -284,7 +284,7 @@ export function HodDepartmentAssetsPage() {
       </div>
 
       {/* Department Monitoring Agent Installer */}
-      <AgentDownloadCard theme="dark" />
+      {/*<AgentDownloadCard theme="dark" />*/}
 
       {/* Scope Tabs + Search/Filter Toolbar */}
       <div className="bg-white border border-slate-200 rounded-xl p-3 flex flex-col lg:flex-row items-center justify-between gap-3 text-xs shadow-2xs">
