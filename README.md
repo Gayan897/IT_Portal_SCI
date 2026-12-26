@@ -190,6 +190,82 @@ Firestore's Spark daily read/write/delete limits are hard quotas and cannot be m
 
 ---
 
+## PostgreSQL storage (optional, Firebase kept)
+
+PostgreSQL can be added **alongside** Firebase without removing anything. Firebase Authentication, Storage, and Firestore stay configured; the backend can store its application collections (`users`, `tickets`, `assets`, `notifications`, `rmm_devices`, `audit_logs`, `settings`, etc.) in PostgreSQL to avoid Firestore read/write quota limits.
+
+### How it works
+
+All database access goes through the `FirebaseService` facade, which supports two modes controlled by `STORAGE_BACKEND`:
+
+| `STORAGE_BACKEND` | Primary reads/writes | Firebase role |
+|---|---|---|
+| `firebase` (default) | Firestore | Primary database; if PostgreSQL is configured, **every write is mirrored to PostgreSQL** (best effort, queued on failure) |
+| `postgres` | PostgreSQL (`pg_documents` table, JSONB documents) | Auth + Storage stay enabled; optional best-effort write mirror to Firestore when `FIREBASE_MIRROR_ENABLED=true` |
+
+PostgreSQL stores documents in a single `pg_documents(collection, id, data jsonb, created_at, updated_at)` table with GIN and collection indexes, created automatically. Documents keep the same shape the code already uses for Firestore, including `FieldValue.increment`, `arrayUnion`, `arrayRemove`, `delete`, server timestamps, queries (`where` with `==`, `!=`, `in`, `not-in`, `<`, `<=`, `>`, `>=`, `array-contains`, `array-contains-any`, plus `orderBy`, `limit`, `count`), batches, and transactions.
+
+### 1. Add PostgreSQL
+
+**Local / on-prem Windows or Linux server (zero monthly database cost)**
+```powershell
+# Example with Docker
+docker run -d --name sci-postgres -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=sci_itsm postgres:16
+```
+Or install PostgreSQL 16 natively and create database `sci_itsm`.
+
+**Railway (cloud hosting)**
+1. In the Railway project, add **New → Database → PostgreSQL**.
+2. On the app service, add variable `DATABASE_URL=${{Postgres.DATABASE_URL}}` (use the actual PostgreSQL service name).
+3. On Railway, `DATABASE_SSL` is not needed when using the internal `DATABASE_URL` (it is handled automatically).
+
+### 2. Configure the backend
+
+```env
+DATABASE_URL=postgresql://postgres:postgres@localhost:5432/sci_itsm
+# or discrete settings:
+# PGHOST=localhost
+# PGPORT=5432
+# PGUSER=postgres
+# PGPASSWORD=postgres
+# PGDATABASE=sci_itsm
+# DATABASE_SSL=false
+STORAGE_BACKEND=firebase
+FIREBASE_MIRROR_ENABLED=false
+```
+
+Keep `STORAGE_BACKEND=firebase` first and deploy. All new writes are now copied into PostgreSQL while Firestore continues to work normally.
+
+### 3. Copy existing Firestore data into PostgreSQL
+
+```powershell
+cd backend
+npm run db:migrate-firebase
+# optional subset:
+# node scripts/migrate-firestore-to-postgres.js --collections=users,tickets,assets
+```
+
+The script is repeatable (upserts by collection + document id) and requires the same Firebase credentials as the backend. For a fresh installation, `npm run seed` writes seed data to both Firestore and PostgreSQL.
+
+### 4. Switch PostgreSQL to primary (optional)
+
+Set:
+
+```env
+STORAGE_BACKEND=postgres
+FIREBASE_MIRROR_ENABLED=false
+```
+
+Redeploy/restart. Now all portal and RMM reads/writes go to PostgreSQL, so Firestore read/write quota is no longer consumed. Firebase remains configured for Auth, Storage, and any other Firebase features; no Firebase data or integration is removed. Setting `STORAGE_BACKEND=firebase` again switches back immediately (Firestore data is still present).
+
+Notes:
+- `GET /api/health` now reports `storageBackend`, `postgresConfigured`, `postgresHealthy`, `postgresMirrorEnabled`, and `firebaseMirrorEnabled`.
+- If PostgreSQL is not configured (missing `DATABASE_URL`/`PGHOST`) when `STORAGE_BACKEND=postgres` is requested, the backend logs a warning and falls back to Firebase/Firestore.
+- Backups: PostgreSQL `pg_dump -Fc sci_itsm > sci_itsm.dump` (nightly), restore with `pg_restore`.
+- If keeping PostgreSQL on a local server, also host the backend on that LAN/server (a cloud Railway backend cannot reach a database on an office PC without a VPN/tunnel).
+
+---
+
 ## Windows desktop app
 
 An installable Tauri v2 desktop shell for the hosted portal lives in [`desktop/`](desktop/README.md). It runs in the system tray, can launch at startup, and supports signed automatic updates.

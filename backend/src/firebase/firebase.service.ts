@@ -1,6 +1,20 @@
 import { Injectable, OnModuleInit, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as admin from 'firebase-admin';
+import { DatabaseService } from '../database/database.service';
+import {
+  FsBatch,
+  FsCollectionRef,
+  FsTransaction,
+  PgBatch,
+  PgCollectionRef,
+  PgTransaction,
+  StorageContext,
+  StorageMode,
+  generateAutoId,
+  runFsTransaction,
+  runPgTransaction,
+} from '../database/storage-adapters';
 
 @Injectable()
 export class FirebaseService implements OnModuleInit {
@@ -10,8 +24,13 @@ export class FirebaseService implements OnModuleInit {
   private _auth: admin.auth.Auth;
   private _storage: admin.storage.Storage;
   private _isConfigured = false;
+  private storageMode: StorageMode = 'firebase';
+  private storageContext: StorageContext | null = null;
 
-  constructor(private configService: ConfigService) {}
+  constructor(
+    private configService: ConfigService,
+    private databaseService: DatabaseService,
+  ) {}
 
   onModuleInit() {
     const projectId = this.configService.get<string>('firebase.projectId');
@@ -29,7 +48,7 @@ export class FirebaseService implements OnModuleInit {
         .filter(Boolean)
         .join(', ');
       this.logger.warn(
-        `Firebase credentials missing (${missing}) — falling back to emulator/default credentials. Set these env vars (or FIREBASE_SERVICE_ACCOUNT_JSON) in production.`,
+        `Firebase credentials missing (${missing}) - falling back to emulator/default credentials. Set these env vars (or FIREBASE_SERVICE_ACCOUNT_JSON) in production.`,
       );
       if (!admin.apps.length) {
         this.app = admin.initializeApp({
@@ -64,7 +83,63 @@ export class FirebaseService implements OnModuleInit {
       ignoreUndefinedProperties: true,
     });
 
+    this.configureStorage();
+
     this.logger.log('Firebase initialized successfully');
+  }
+
+  private configureStorage() {
+    const requested = String(process.env.STORAGE_BACKEND || '')
+      .trim()
+      .toLowerCase();
+    const wantsPostgres = ['postgres', 'postgresql', 'pg'].includes(requested);
+    const pgAvailable = this.databaseService.isConfigured;
+
+    if (wantsPostgres && !pgAvailable) {
+      this.logger.warn(
+        'STORAGE_BACKEND=postgres requested but PostgreSQL is not configured (missing DATABASE_URL/PGHOST). Falling back to Firebase/Firestore storage.',
+      );
+    }
+
+    this.storageMode = wantsPostgres && pgAvailable ? 'postgres' : 'firebase';
+
+    const mirrorToPostgres =
+      this.storageMode === 'firebase' && pgAvailable;
+    const mirrorToFirebase =
+      this.storageMode === 'postgres' &&
+      ['1', 'true', 'yes', 'on'].includes(
+        String(process.env.FIREBASE_MIRROR_ENABLED || '').toLowerCase(),
+      );
+
+    this.storageContext = {
+      database: this.databaseService,
+      firestore: this._firestore,
+      mode: this.storageMode,
+      mirrorToPostgres,
+      mirrorToFirebase,
+      logger: this.logger,
+    };
+
+    if (this.storageMode === 'postgres') {
+      this.logger.log(
+        `Storage backend: PostgreSQL (primary)${
+          mirrorToFirebase ? ' with Firestore mirror' : ''
+        }; Firebase Auth/Storage remain enabled.`,
+      );
+    } else if (mirrorToPostgres) {
+      this.logger.log(
+        'Storage backend: Firebase/Firestore (primary) with PostgreSQL mirror enabled.',
+      );
+    } else {
+      this.logger.log('Storage backend: Firebase/Firestore (primary).');
+    }
+  }
+
+  private get context(): StorageContext {
+    if (!this.storageContext) {
+      this.configureStorage();
+    }
+    return this.storageContext!;
   }
 
   get isConfigured(): boolean {
@@ -83,31 +158,74 @@ export class FirebaseService implements OnModuleInit {
     return this._storage;
   }
 
-  /** Helper: get a collection reference */
-  collection(name: string): admin.firestore.CollectionReference {
-    return this._firestore.collection(name);
+  get backend(): StorageMode {
+    return this.storageMode;
   }
 
-  /** Helper: get a document reference */
-  doc(collection: string, id: string): admin.firestore.DocumentReference {
-    return this._firestore.collection(collection).doc(id);
+  get isPostgresPrimary(): boolean {
+    return this.storageMode === 'postgres';
+  }
+
+  get isPostgresMirrorEnabled(): boolean {
+    return this.context.mirrorToPostgres;
+  }
+
+  get isFirebaseMirrorEnabled(): boolean {
+    return this.context.mirrorToFirebase;
+  }
+
+  /** Helper: get a collection reference (Firestore or PostgreSQL-backed) */
+  collection(name: string): FirebaseFirestore.CollectionReference {
+    if (this.context.mode === 'postgres') {
+      return new PgCollectionRef(this.context, name) as unknown as FirebaseFirestore.CollectionReference;
+    }
+    return new FsCollectionRef(
+      this.context,
+      this._firestore.collection(name),
+    ) as unknown as FirebaseFirestore.CollectionReference;
+  }
+
+  /** Helper: get a document reference (Firestore or PostgreSQL-backed) */
+  doc(collection: string, id: string): FirebaseFirestore.DocumentReference {
+    if (this.context.mode === 'postgres') {
+      return new PgCollectionRef(this.context, collection).doc(
+        id,
+      ) as unknown as FirebaseFirestore.DocumentReference;
+    }
+    return new FsCollectionRef(
+      this.context,
+      this._firestore.collection(collection),
+    ).doc(id) as unknown as FirebaseFirestore.DocumentReference;
   }
 
   /** Helper: generate a new document with auto-ID */
   generateId(collection: string): string {
+    if (this.context.mode === 'postgres') {
+      return generateAutoId();
+    }
     return this._firestore.collection(collection).doc().id;
   }
 
   /** Helper: run a transaction */
   async runTransaction<T>(
-    fn: (transaction: admin.firestore.Transaction) => Promise<T>,
+    fn: (transaction: FirebaseFirestore.Transaction) => Promise<T>,
   ): Promise<T> {
-    return this._firestore.runTransaction(fn);
+    if (this.context.mode === 'postgres') {
+      return runPgTransaction(this.context, (tx: PgTransaction) =>
+        fn(tx as unknown as FirebaseFirestore.Transaction),
+      );
+    }
+    return runFsTransaction(this.context, (tx: FsTransaction) =>
+      fn(tx as unknown as FirebaseFirestore.Transaction),
+    );
   }
 
   /** Helper: batch write */
-  batch(): admin.firestore.WriteBatch {
-    return this._firestore.batch();
+  batch(): FirebaseFirestore.WriteBatch {
+    if (this.context.mode === 'postgres') {
+      return new PgBatch(this.context) as unknown as FirebaseFirestore.WriteBatch;
+    }
+    return new FsBatch(this.context) as unknown as FirebaseFirestore.WriteBatch;
   }
 
   /** Helper: server timestamp */
@@ -140,4 +258,3 @@ export class FirebaseService implements OnModuleInit {
     return admin.firestore.Timestamp.now();
   }
 }
-

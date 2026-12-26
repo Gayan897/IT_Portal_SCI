@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as admin from 'firebase-admin';
 import * as argon2 from 'argon2';
+import { Pool } from 'pg';
 
 // 1. Try loading from all possible locations
 dotenv.config({ path: path.resolve(__dirname, '../.env') });
@@ -62,6 +63,64 @@ async function runSeed() {
   const db = admin.firestore();
   db.settings({ ignoreUndefinedProperties: true });
 
+  // Optional PostgreSQL mirror: seed writes go to both Firestore and PostgreSQL
+  // when PostgreSQL connection settings are present, so the seed works whether
+  // STORAGE_BACKEND is firebase or postgres.
+  let pgPool: Pool | null = null;
+  const pgConnectionString =
+    process.env.DATABASE_URL ||
+    process.env.POSTGRES_URL ||
+    process.env.POSTGRESQL_URL;
+  const pgHost = process.env.PGHOST || process.env.POSTGRES_HOST;
+  if (pgConnectionString || pgHost) {
+    const useSsl =
+      ['1', 'true', 'require'].includes(
+        String(process.env.DATABASE_SSL || process.env.PGSSL || '').toLowerCase(),
+      ) ||
+      /sslmode=(require|verify-ca|verify-full)/i.test(pgConnectionString || '');
+    pgPool = new Pool({
+      connectionString: pgConnectionString || undefined,
+      host: pgConnectionString ? undefined : pgHost || 'localhost',
+      port: pgConnectionString
+        ? undefined
+        : parseInt(process.env.PGPORT || process.env.POSTGRES_PORT || '5432', 10),
+      user: pgConnectionString
+        ? undefined
+        : process.env.PGUSER || process.env.POSTGRES_USER || 'postgres',
+      password: pgConnectionString
+        ? undefined
+        : process.env.PGPASSWORD || process.env.POSTGRES_PASSWORD || '',
+      database: pgConnectionString
+        ? undefined
+        : process.env.PGDATABASE || process.env.POSTGRES_DB || 'sci_itsm',
+      ssl: useSsl ? { rejectUnauthorized: false } : undefined,
+    });
+    await pgPool.query(`
+      CREATE TABLE IF NOT EXISTS pg_documents (
+        collection text NOT NULL,
+        id text NOT NULL,
+        data jsonb NOT NULL DEFAULT '{}'::jsonb,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (collection, id)
+      )
+    `);
+    console.log('[Config Check] PostgreSQL seed mirror enabled');
+  }
+
+  const seedSet = async (collection: string, id: string, data: any) => {
+    await db.collection(collection).doc(id).set(data);
+    if (pgPool) {
+      await pgPool.query(
+        `INSERT INTO pg_documents (collection, id, data, updated_at)
+         VALUES ($1, $2, $3::jsonb, now())
+         ON CONFLICT (collection, id)
+         DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
+        [collection, id, JSON.stringify(data)],
+      );
+    }
+  };
+
   const passwordHash = await argon2.hash('Admin@123', {
     type: argon2.argon2id,
   });
@@ -83,7 +142,7 @@ async function runSeed() {
   ];
 
   for (const d of departments) {
-    await db.collection('departments').doc(d.id).set({ ...d, isActive: true, createdAt: now, updatedAt: now });
+    await seedSet('departments', d.id, { ...d, isActive: true, createdAt: now, updatedAt: now });
   }
 
   console.log('2. Seeding Static System Administrator, IT Manager & Sample HOD...');
@@ -124,7 +183,7 @@ async function runSeed() {
   for (const u of users) {
     // IT Manager gets its own fixed password hash
     const hash = u.role === 'IT_MANAGER' ? itManagerPasswordHash : passwordHash;
-    await db.collection('users').doc(u.id).set({
+    await seedSet('users', u.id, {
       ...u,
       passwordHash: hash,
       isActive: true,
@@ -164,7 +223,7 @@ async function runSeed() {
   ];
 
   for (const c of categories) {
-    await db.collection('categories').doc(c.id).set({ ...c, createdAt: now, updatedAt: now });
+    await seedSet('categories', c.id, { ...c, createdAt: now, updatedAt: now });
   }
 
   console.log('4. Seeding SLA Policies...');
@@ -208,7 +267,7 @@ async function runSeed() {
   ];
 
   for (const s of slaPolicies) {
-    await db.collection('sla_policies').doc(s.id).set({ ...s, createdAt: now, updatedAt: now });
+    await seedSet('sla_policies', s.id, { ...s, createdAt: now, updatedAt: now });
   }
 
   console.log('5. Seeding Service Catalog...');
@@ -248,14 +307,18 @@ async function runSeed() {
   ];
 
   for (const item of catalog) {
-    await db.collection('service_catalog').doc(item.id).set({ ...item, createdAt: now, updatedAt: now });
+    await seedSet('service_catalog', item.id, { ...item, createdAt: now, updatedAt: now });
   }
 
   console.log('6. Initializing Ticket Counter...');
-  await db.collection('counters').doc('tickets').set({
+  await seedSet('counters', 'tickets', {
     current: 0,
     lastUpdated: now,
   });
+
+  if (pgPool) {
+    await pgPool.end().catch(() => {});
+  }
 
   console.log('--- ENTERPRISE SEED COMPLETED SUCCESSFULLY! ---');
   console.log('System is configured with clean enterprise schemas and baseline catalogs.');
