@@ -53,6 +53,8 @@ export class SettingsService implements OnModuleInit {
   private readonly logger = new Logger(SettingsService.name);
   private readonly COLLECTION = 'system_config';
   private readonly DOC_ID = 'platform_settings';
+  private readonly SETTINGS_CACHE_TTL_MS = 5 * 60_000;
+  private cachedSettings: { at: number; value: PlatformSettings } | null = null;
 
   constructor(private firebaseService: FirebaseService) {}
 
@@ -152,15 +154,25 @@ export class SettingsService implements OnModuleInit {
   }
 
   async getSettings(): Promise<PlatformSettings> {
+    if (
+      this.cachedSettings &&
+      Date.now() - this.cachedSettings.at < this.SETTINGS_CACHE_TTL_MS
+    ) {
+      return this.cachedSettings.value;
+    }
     try {
       const doc = await this.firebaseService.doc(this.COLLECTION, this.DOC_ID).get();
       if (!doc.exists) {
-        return this.getDefaults();
+        const defaults = this.getDefaults();
+        this.cachedSettings = { at: Date.now(), value: defaults };
+        return defaults;
       }
-      return this.sanitizeResponse(doc.data());
+      const value = this.sanitizeResponse(doc.data());
+      this.cachedSettings = { at: Date.now(), value };
+      return value;
     } catch (err: any) {
-      this.logger.warn(`Failed to read settings from Firestore, returning defaults: ${err?.message}`);
-      return this.getDefaults();
+      this.logger.warn(`Failed to read settings from Firestore, returning cached/default values: ${err?.message}`);
+      return this.cachedSettings?.value || this.getDefaults();
     }
   }
 
@@ -205,6 +217,8 @@ export class SettingsService implements OnModuleInit {
 
     this.applySmtpToEnv(nextEmail);
     await this.firebaseService.doc(this.COLLECTION, this.DOC_ID).set(nextDoc, { merge: true });
-    return this.sanitizeResponse(nextDoc);
+    const sanitized = this.sanitizeResponse(nextDoc);
+    this.cachedSettings = { at: Date.now(), value: sanitized };
+    return sanitized;
   }
 }

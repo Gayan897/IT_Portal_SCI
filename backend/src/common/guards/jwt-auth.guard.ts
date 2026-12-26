@@ -12,12 +12,38 @@ import { FirebaseService } from '../../firebase/firebase.service';
 
 @Injectable()
 export class JwtAuthGuard implements CanActivate {
+  // Access tokens are already verified by JWT. Cache the active-account lookup
+  // briefly so polling/API requests do not cost one Firestore read per call.
+  private readonly userActiveCache = new Map<string, { active: boolean; at: number }>();
+  private readonly USER_ACTIVE_CACHE_TTL_MS = 2 * 60_000;
+
   constructor(
     private reflector: Reflector,
     private jwtService: JwtService,
     private configService: ConfigService,
     private firebaseService: FirebaseService,
   ) {}
+
+  private async isUserActive(userId: string): Promise<boolean> {
+    const cached = this.userActiveCache.get(userId);
+    if (cached && Date.now() - cached.at < this.USER_ACTIVE_CACHE_TTL_MS) {
+      return cached.active;
+    }
+    try {
+      const userDoc = await this.firebaseService.doc('users', userId).get();
+      const active = Boolean(userDoc.exists && userDoc.data()?.isActive);
+      this.userActiveCache.set(userId, { active, at: Date.now() });
+      if (this.userActiveCache.size > 2000) {
+        const oldestKey = this.userActiveCache.keys().next().value;
+        if (oldestKey) this.userActiveCache.delete(oldestKey);
+      }
+      return active;
+    } catch (err) {
+      // During transient Firestore/quota failures keep already-verified sessions alive.
+      if (cached) return cached.active;
+      throw err;
+    }
+  }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
@@ -41,8 +67,7 @@ export class JwtAuthGuard implements CanActivate {
         secret: this.configService.get<string>('jwt.secret'),
       });
 
-      const userDoc = await this.firebaseService.doc('users', payload.sub).get();
-      if (!userDoc.exists || !userDoc.data()?.isActive) {
+      if (!(await this.isUserActive(payload.sub))) {
         throw new UnauthorizedException('Account is deactivated');
       }
 
