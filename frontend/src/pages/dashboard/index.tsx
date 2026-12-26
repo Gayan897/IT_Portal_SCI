@@ -50,7 +50,7 @@ import { useAuthStore } from '../../stores/auth.store';
 import { getDepartmentInfo } from '../../data/company-departments';
 import staffDirectoryData from '../../data/staff-directory.json';
 import { getHrOnboardingRole, isHrOnboardingAuthorized } from '../../data/hr-onboarding-config';
-//import { AgentDownloadCard } from '../../components/rmm/agent-download-card';
+import { AgentDownloadCard } from '../../components/rmm/agent-download-card';
 
 export function DashboardPage() {
   const { openTab } = useWorkspaceStore();
@@ -201,7 +201,7 @@ export function DashboardPage() {
         </div>
 
         {/* RMM Endpoint Monitoring Agent Download (HOD Self-Service) */}
-        {/*<AgentDownloadCard theme="dark" />*/}
+        <AgentDownloadCard theme="dark" />
 
         {/* HR Onboarding Authorization Card (Dilini - HOD HR) */}
         {canAccessHrOnboarding && (
@@ -769,7 +769,7 @@ export function DashboardPage() {
         </div>
 
         {/* RMM Endpoint Monitoring Agent Download (Employee Self-Service) */}
-        {/*<AgentDownloadCard theme="light" />*/}
+        *<AgentDownloadCard theme="light" />
 
         {/* Quick Action Tiles */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
