@@ -441,9 +441,12 @@ export function RmmPage() {
     fetchOverview();
     fetchScripts();
 
-    const pollTimer = setInterval(() => {
-      void fetchOverview(true);
-    }, 30_000);
+    const pollIfVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchOverview(true);
+      }
+    };
+    const pollTimer = setInterval(pollIfVisible, 60_000);
 
     const s = getSocket();
     const onNotif = (payload: any) => {
@@ -452,9 +455,13 @@ export function RmmPage() {
       }
     };
     s.on('notification', onNotif);
+    document.addEventListener('visibilitychange', pollIfVisible);
+    window.addEventListener('focus', pollIfVisible);
     return () => {
       clearInterval(pollTimer);
       s.off('notification', onNotif);
+      document.removeEventListener('visibilitychange', pollIfVisible);
+      window.removeEventListener('focus', pollIfVisible);
     };
   }, []);
 

@@ -35,8 +35,11 @@ export class RmmController {
   @ApiBearerAuth()
   @Roles(Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT)
   @ApiOperation({ summary: 'Get RMM dashboard overview, devices, alerts, and pending cleanup authorizations' })
-  getOverview(@CurrentUser() user: any) {
-    return this.rmmService.getOverview(user?.role);
+  getOverview(@CurrentUser() user: any, @Query('fresh') fresh?: string) {
+    return this.rmmService.getOverview(
+      user?.role,
+      fresh === '1' || fresh === 'true',
+    );
   }
 
   @Get('devices')

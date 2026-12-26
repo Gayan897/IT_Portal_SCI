@@ -88,8 +88,19 @@ export function ZammadSecondaryPanel() {
   useEffect(() => {
     if (sidebarPanel === 'overviews') {
       fetchCounts();
-      const interval = setInterval(fetchCounts, 15000);
-      return () => clearInterval(interval);
+      const refreshIfVisible = () => {
+        if (document.visibilityState === 'visible') {
+          fetchCounts();
+        }
+      };
+      const interval = setInterval(refreshIfVisible, 2 * 60_000);
+      document.addEventListener('visibilitychange', refreshIfVisible);
+      window.addEventListener('focus', refreshIfVisible);
+      return () => {
+        clearInterval(interval);
+        document.removeEventListener('visibilitychange', refreshIfVisible);
+        window.removeEventListener('focus', refreshIfVisible);
+      };
     }
     if (sidebarPanel === 'notifications') {
       fetchNotifications();

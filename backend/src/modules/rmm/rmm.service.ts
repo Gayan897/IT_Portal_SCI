@@ -172,8 +172,35 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
   private readonly COMMANDS_COL = 'rmm_commands';
   private readonly SETTINGS_DOC = 'rmm_settings';
 
+  // Firestore Spark-plan friendly persistence settings. Live status is kept in
+  // memory; unchanged telemetry is flushed in batches every 15 minutes and
+  // important state changes (online/offline/alerts/commands) are written immediately.
+  private readonly DEVICE_PERSIST_INTERVAL_MS = 15 * 60_000;
+  private readonly ALERT_ENSURE_COOLDOWN_MS = 15 * 60_000;
+  private readonly DIRECTORY_CACHE_TTL_MS = 6 * 60 * 60_000;
+  private readonly OVERVIEW_CACHE_TTL_MS = 4 * 60_000;
+  private readonly PROBE_INTERVAL_MS = 5 * 60_000;
+  private readonly ASSET_SYNC_INTERVAL_MS = 6 * 60 * 60_000;
+
   private monitorInterval: NodeJS.Timeout | null = null;
   private cachedSettings: RmmSettings | null = null;
+
+  private deviceCache = new Map<string, any>();
+  private devicesLoaded = false;
+  private devicesLoadPromise: Promise<void> | null = null;
+  private dirtyDeviceIds = new Set<string>();
+  private devicePersistedAt = new Map<string, number>();
+  private alertEnsureCache = new Map<string, { at: number; alert: any }>();
+  private alertResolveCheckedAt = new Map<string, number>();
+  private readonly ALERT_RESOLVE_RECHECK_MS = 15 * 60_000;
+  private directoryCache: {
+    assets?: { at: number; items: any[] };
+    users?: { at: number; items: any[] };
+  } = {};
+  private directoryFailedAt = new Map<'assets' | 'users', number>();
+  private assetSyncAt = new Map<string, number>();
+  private overviewDataCache: { at: number; alerts: any[]; commands: any[] } | null = null;
+  private lastProbeRunAt = 0;
 
   constructor(
     private readonly firebaseService: FirebaseService,
@@ -183,17 +210,129 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   onModuleInit() {
+    // Load once; afterwards all heartbeat/check-in handling is served from
+    // memory and persisted with throttling instead of scanning Firestore.
+    void this.ensureDevicesLoaded().catch((err) => {
+      this.logger.warn(`RMM device cache warm-up skipped: ${err?.message || err}`);
+    });
     this.monitorInterval = setInterval(() => {
       void this.runScheduledChecks().catch((err) => {
         this.logger.warn(`RMM scheduled check skipped: ${err?.message || err}`);
       });
-    }, 30_000);
+    }, 60_000);
   }
 
   onModuleDestroy() {
     if (this.monitorInterval) {
       clearInterval(this.monitorInterval);
       this.monitorInterval = null;
+    }
+    void this.flushDirtyDevices(true);
+  }
+
+  private async ensureDevicesLoaded(): Promise<void> {
+    if (this.devicesLoaded) return;
+    if (this.devicesLoadPromise) return this.devicesLoadPromise;
+    this.devicesLoadPromise = (async () => {
+      const snap = await this.firebaseService.collection(this.DEVICES_COL).get();
+      for (const docSnap of snap.docs) {
+        if (!this.deviceCache.has(docSnap.id)) {
+          const data = { id: docSnap.id, ...(docSnap.data() as any) };
+          this.deviceCache.set(docSnap.id, data);
+          if (!this.devicePersistedAt.has(docSnap.id)) {
+            this.devicePersistedAt.set(docSnap.id, Date.now());
+          }
+        }
+      }
+      this.devicesLoaded = true;
+    })().finally(() => {
+      this.devicesLoadPromise = null;
+    });
+    return this.devicesLoadPromise;
+  }
+
+  private async getDeviceFromCache(id: string): Promise<any | null> {
+    await this.ensureDevicesLoaded();
+    return this.deviceCache.get(id) || null;
+  }
+
+  private cachePatchDevice(id: string, patch: any): any {
+    const current = this.deviceCache.get(id) || { id };
+    const next = { ...current, ...patch };
+    this.deviceCache.set(id, next);
+    return next;
+  }
+
+  private async persistDeviceNow(id: string): Promise<void> {
+    const device = this.deviceCache.get(id);
+    if (!device) return;
+    await this.firebaseService.doc(this.DEVICES_COL, id).set(device, { merge: true });
+    this.dirtyDeviceIds.delete(id);
+    this.devicePersistedAt.set(id, Date.now());
+  }
+
+  private async persistDeviceSafely(id: string): Promise<void> {
+    try {
+      await this.persistDeviceNow(id);
+    } catch (err: any) {
+      this.dirtyDeviceIds.add(id);
+      this.logger.warn(`RMM device persist failed for ${id}: ${err?.message || err}`);
+    }
+  }
+
+  private async flushDirtyDevices(force = false): Promise<void> {
+    if (this.dirtyDeviceIds.size === 0) return;
+    const nowMs = Date.now();
+    for (const id of Array.from(this.dirtyDeviceIds)) {
+      const lastPersist = this.devicePersistedAt.get(id) || 0;
+      if (!force && nowMs - lastPersist < this.DEVICE_PERSIST_INTERVAL_MS) continue;
+      try {
+        await this.persistDeviceNow(id);
+      } catch (err: any) {
+        this.logger.warn(`RMM dirty flush skipped for ${id}: ${err?.message || err}`);
+      }
+    }
+  }
+
+  private invalidateOverviewCache() {
+    this.overviewDataCache = null;
+  }
+
+  private async getDirectory(name: 'assets' | 'users'): Promise<any[]> {
+    const nowMs = Date.now();
+    const cached = this.directoryCache[name];
+    if (cached && nowMs - cached.at < this.DIRECTORY_CACHE_TTL_MS) {
+      return cached.items;
+    }
+    if (nowMs - (this.directoryFailedAt.get(name) || 0) < 60_000) {
+      return cached?.items || [];
+    }
+    try {
+      const snap = await this.firebaseService.collection(name).get();
+      const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+      this.directoryCache[name] = { at: nowMs, items };
+      this.directoryFailedAt.delete(name);
+      return items;
+    } catch (err: any) {
+      this.directoryFailedAt.set(name, nowMs);
+      this.logger.warn(`RMM directory cache (${name}) skipped: ${err?.message || err}`);
+      return cached?.items || [];
+    }
+  }
+
+  private updateDirectoryItem(
+    name: 'assets' | 'users',
+    id: string,
+    patch: any,
+    isNew = false,
+  ) {
+    const entry = this.directoryCache[name];
+    if (!entry) return;
+    const index = entry.items.findIndex((item) => item.id === id);
+    if (index >= 0) {
+      entry.items[index] = { ...entry.items[index], ...patch };
+    } else if (isNew) {
+      entry.items.push({ id, ...patch });
     }
   }
 
@@ -239,9 +378,9 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       this.cachedSettings = initial;
       return initial;
     } catch {
-      const fallback = this.getDefaultSettings();
-      this.cachedSettings = fallback;
-      return fallback;
+      // Do not cache a failed read: a cached random fallback enrollment key
+      // would lock agents out until the backend restarts.
+      return this.cachedSettings || this.getDefaultSettings();
     }
   }
 
@@ -449,18 +588,25 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
   }
 
   async listDevices(): Promise<any[]> {
-    const [snap, settings] = await Promise.all([
-      this.firebaseService.collection(this.DEVICES_COL).get(),
-      this.getSettings(),
-    ]);
+    await this.ensureDevicesLoaded();
+    const settings = await this.getSettings();
 
     const newlyOffline: Array<{ raw: any; reason: string }> = [];
-    const devices = snap.docs.map((d) => {
-      const raw = { id: d.id, ...(d.data() as any) };
+    const devices = Array.from(this.deviceCache.values()).map((cached) => {
+      const raw = { ...cached };
       const computed = this.computeHeartbeatStatus(raw, settings);
       if (computed.status === 'OFFLINE' && raw.status !== 'OFFLINE' && raw.lastSeenAt) {
+        const offlineDevice = {
+          ...raw,
+          status: 'OFFLINE',
+          statusReason: computed.reason || '',
+          updatedAt: new Date().toISOString(),
+        };
+        this.deviceCache.set(raw.id, offlineDevice);
+        raw.status = 'OFFLINE';
+        raw.statusReason = computed.reason || '';
         newlyOffline.push({
-          raw: { ...raw, status: 'OFFLINE', statusReason: computed.reason || '' },
+          raw: offlineDevice,
           reason: computed.reason || 'Agent heartbeat timed out',
         });
       }
@@ -475,10 +621,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     if (newlyOffline.length > 0) {
       void Promise.all(
         newlyOffline.map(async ({ raw, reason }) => {
-          await this.firebaseService
-            .doc(this.DEVICES_COL, raw.id)
-            .set({ status: 'OFFLINE', statusReason: reason }, { merge: true })
-            .catch(() => {});
+          await this.persistDeviceNow(raw.id).catch(() => {});
           await this.ensureAlert(
             raw,
             'OFFLINE',
@@ -509,7 +652,16 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
   }
 
   async listAlerts(): Promise<any[]> {
-    const snap = await this.firebaseService.collection(this.ALERTS_COL).get();
+    let snap: FirebaseFirestore.QuerySnapshot;
+    try {
+      snap = await this.firebaseService
+        .collection(this.ALERTS_COL)
+        .orderBy('createdAt', 'desc')
+        .limit(200)
+        .get();
+    } catch {
+      snap = await this.firebaseService.collection(this.ALERTS_COL).limit(200).get();
+    }
     const alerts = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
     alerts.sort(
       (a, b) =>
@@ -518,21 +670,60 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     return alerts.slice(0, 200);
   }
 
-  async getOverview(userRole?: string) {
-    const [devices, alerts, settings, cmdsSnap] = await Promise.all([
+  async getOverview(userRole?: string, forceRefresh = false) {
+    await this.ensureDevicesLoaded();
+    const [devices, settings] = await Promise.all([
       this.listDevices(),
-      this.listAlerts(),
       this.getSettings(),
-      this.firebaseService.collection(this.COMMANDS_COL).get(),
     ]);
 
-    const commands = cmdsSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as any) }))
-      .sort(
-        (a, b) =>
-          new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime(),
-      )
-      .slice(0, 60);
+    const cached = this.overviewDataCache;
+    const cacheFresh =
+      !forceRefresh &&
+      cached &&
+      Date.now() - cached.at < this.overviewCacheTtl();
+    let alerts: any[] = [];
+    let commands: any[] = [];
+
+    if (cacheFresh && cached) {
+      alerts = cached.alerts;
+      commands = cached.commands;
+    } else {
+      try {
+        const [alertsSnap, cmdsSnap] = await Promise.all([
+          this.firebaseService
+            .collection(this.ALERTS_COL)
+            .orderBy('createdAt', 'desc')
+            .limit(200)
+            .get(),
+          this.firebaseService
+            .collection(this.COMMANDS_COL)
+            .orderBy('createdAt', 'desc')
+            .limit(60)
+            .get(),
+        ]);
+        alerts = alertsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+        alerts.sort(
+          (a, b) =>
+            new Date(b.createdAt || 0).getTime() -
+            new Date(a.createdAt || 0).getTime(),
+        );
+        commands = cmdsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+        commands.sort(
+          (a, b) =>
+            new Date(b.createdAt || 0).getTime() -
+            new Date(a.createdAt || 0).getTime(),
+        );
+        this.overviewDataCache = { at: Date.now(), alerts, commands };
+      } catch (err) {
+        if (cached) {
+          alerts = cached.alerts;
+          commands = cached.commands;
+        } else {
+          throw err;
+        }
+      }
+    }
 
     const openAlerts = alerts.filter((a) => a.status !== 'RESOLVED');
     const pendingAuthorizations = commands.filter(
@@ -564,6 +755,10 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       pendingAuthorizations,
       settings: safeSettings,
     };
+  }
+
+  private overviewCacheTtl(): number {
+    return this.OVERVIEW_CACHE_TTL_MS;
   }
 
   async createDevice(data: any) {
@@ -619,7 +814,8 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       updatedAt: now,
     };
 
-    await this.firebaseService.doc(this.DEVICES_COL, id).set(device);
+    this.deviceCache.set(id, device);
+    await this.persistDeviceNow(id)
 
     if (monitorType === 'HTTP' || monitorType === 'TCP') {
       return this.probeDevice(id);
@@ -629,9 +825,8 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
   }
 
   async updateDevice(id: string, data: any) {
-    const docRef = this.firebaseService.doc(this.DEVICES_COL, id);
-    const snap = await docRef.get();
-    if (!snap.exists) {
+    const existing = await this.getDeviceFromCache(id);
+    if (!existing) {
       throw new NotFoundException('Monitored device not found');
     }
 
@@ -663,18 +858,25 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    await docRef.set(updates, { merge: true });
-    const updated = await docRef.get();
-    return { id: updated.id, ...(updated.data() as any) };
+    await this.ensureDevicesLoaded();
+    this.cachePatchDevice(id, updates);
+    await this.persistDeviceNow(id);
+    return { ...(this.deviceCache.get(id) || { id }) };
   }
 
   async deleteDevice(id: string) {
-    const docRef = this.firebaseService.doc(this.DEVICES_COL, id);
-    const snap = await docRef.get();
-    if (!snap.exists) {
+    const existing = await this.getDeviceFromCache(id);
+    if (!existing) {
       throw new NotFoundException('Monitored device not found');
     }
-    await docRef.delete();
+    await this.firebaseService.doc(this.DEVICES_COL, id).delete();
+    this.deviceCache.delete(id);
+    this.dirtyDeviceIds.delete(id);
+    this.devicePersistedAt.delete(id);
+    this.alertEnsureCache.forEach((_value, key) => {
+      if (key.startsWith(`${id}:`)) this.alertEnsureCache.delete(key);
+    });
+    this.invalidateOverviewCache();
     return { success: true };
   }
 
@@ -753,32 +955,29 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
   }
 
   async probeDevice(id: string) {
-    const docRef = this.firebaseService.doc(this.DEVICES_COL, id);
-    const snap = await docRef.get();
-    if (!snap.exists) {
+    const existing = await this.getDeviceFromCache(id);
+    if (!existing) {
       throw new NotFoundException('Monitored device not found');
     }
 
-    const device: any = { id: snap.id, ...(snap.data() as any) };
+    const device: any = { ...existing };
     const settings = await this.getSettings();
     const now = new Date().toISOString();
 
     if (device.monitorType === 'AGENT' || device.monitorType === 'WEB_SESSION' || device.monitorType === 'LAN_PING') {
       const computed = this.computeHeartbeatStatus(device, settings);
-      await docRef.set(
-        {
-          status: computed.status,
-          statusReason: computed.reason || '',
-          lastProbedAt: now,
-          updatedAt: now,
-        },
-        { merge: true },
-      );
+      const patch = {
+        status: computed.status,
+        statusReason: computed.reason || '',
+        lastProbedAt: now,
+        updatedAt: now,
+      };
+      this.cachePatchDevice(id, patch);
+      await this.persistDeviceSafely(id);
       if (computed.status === 'OFFLINE' || computed.status === 'CRITICAL') {
-        await this.ensureAlert(device, 'OFFLINE', 'CRITICAL', computed.reason || 'Device offline');
+        await this.ensureAlert({ ...device, ...patch }, 'OFFLINE', 'CRITICAL', computed.reason || 'Device offline');
       }
-      const refreshed = await docRef.get();
-      return { id: refreshed.id, ...(refreshed.data() as any) };
+      return { ...(this.deviceCache.get(id) || { id, ...patch }) };
     }
 
     const host = (device.probeTarget || device.ipAddress || device.hostname || '').trim();
@@ -812,20 +1011,33 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       updatedAt: now,
     };
 
-    await docRef.set(updates, { merge: true });
+    const statusChanged = device.status !== updates.status || device.lastProbeStatus !== updates.lastProbeStatus;
+    const nextDevice = { ...device, ...updates };
+    this.cachePatchDevice(id, updates);
+
+    // Persist only meaningful state changes immediately; normal probe telemetry
+    // is flushed on the throttled batch schedule.
+    if (statusChanged) {
+      await this.persistDeviceSafely(id);
+      this.invalidateOverviewCache();
+    } else {
+      this.dirtyDeviceIds.add(id);
+    }
 
     if (probeResult.ok) {
-      await this.resolveDeviceAlerts(id, ['PROBE_DOWN', 'OFFLINE']);
+      if (device.lastProbeStatus === 'DOWN' || device.status === 'CRITICAL') {
+        await this.resolveDeviceAlerts(id, ['PROBE_DOWN', 'OFFLINE']);
+      }
     } else {
       await this.ensureAlert(
-        { ...device, ...updates },
+        nextDevice,
         'PROBE_DOWN',
         'CRITICAL',
         `${device.displayName || device.hostname} unreachable (${target}): ${probeResult.error}`,
       );
     }
 
-    return { ...device, ...updates };
+    return nextDevice;
   }
 
   async probeAll() {
@@ -842,31 +1054,46 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async runScheduledChecks() {
-    const devices = await this.listDevices();
+    await this.ensureDevicesLoaded();
     const settings = await this.getSettings();
+    const nowMs = Date.now();
+    const shouldProbe = nowMs - this.lastProbeRunAt >= this.PROBE_INTERVAL_MS;
+    if (shouldProbe) this.lastProbeRunAt = nowMs;
 
-    for (const d of devices) {
+    for (const cached of Array.from(this.deviceCache.values())) {
+      const d: any = { ...cached };
       if (d.monitorType === 'HTTP' || d.monitorType === 'TCP') {
-        await this.probeDevice(d.id).catch(() => {});
-      } else if (
+        if (shouldProbe) {
+          await this.probeDevice(d.id).catch(() => {});
+        }
+        continue;
+      }
+
+      if (
         (d.monitorType === 'AGENT' || d.monitorType === 'WEB_SESSION') &&
         d.lastSeenAt
       ) {
         const computed = this.computeHeartbeatStatus(d, settings);
-        if (computed.status === 'OFFLINE') {
-          await this.firebaseService
-            .doc(this.DEVICES_COL, d.id)
-            .set({ status: 'OFFLINE', statusReason: computed.reason || '' }, { merge: true })
-            .catch(() => {});
+        if (computed.status === 'OFFLINE' && d.status !== 'OFFLINE') {
+          const offlineDevice = {
+            ...d,
+            status: 'OFFLINE' as RmmDeviceStatus,
+            statusReason: computed.reason || '',
+            updatedAt: new Date().toISOString(),
+          };
+          this.deviceCache.set(d.id, offlineDevice);
+          await this.persistDeviceSafely(d.id);
           await this.ensureAlert(
-            d,
+            offlineDevice,
             'OFFLINE',
             'CRITICAL',
             `${d.displayName || d.hostname} went offline (${computed.reason})`,
-          );
+          ).catch(() => {});
         }
       }
     }
+
+    await this.flushDirtyDevices();
   }
 
   private async ensureAlert(
@@ -875,15 +1102,25 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     severity: 'CRITICAL' | 'WARNING' | 'INFO',
     message: string,
   ) {
+    const cacheKey = `${device.id}:${metricKey}`;
+    const cachedAlert = this.alertEnsureCache.get(cacheKey);
+    if (cachedAlert && Date.now() - cachedAlert.at < this.ALERT_ENSURE_COOLDOWN_MS) {
+      return cachedAlert.alert;
+    }
+
     const existingSnap = await this.firebaseService
       .collection(this.ALERTS_COL)
       .where('deviceId', '==', device.id)
       .where('metricKey', '==', metricKey)
+      .limit(10)
       .get();
 
     const active = existingSnap.docs.find((d) => d.data()?.status !== 'RESOLVED');
     if (active) {
-      return { id: active.id, ...(active.data() as any) };
+      const alert = { id: active.id, ...(active.data() as any) };
+      this.alertEnsureCache.set(cacheKey, { at: Date.now(), alert });
+      this.clearDeviceResolveMarkers(device.id);
+      return alert;
     }
 
     const id = `rmm-alt-${uuidv4().slice(0, 8)}`;
@@ -909,6 +1146,9 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     };
 
     await this.firebaseService.doc(this.ALERTS_COL, id).set(alert);
+    this.alertEnsureCache.set(cacheKey, { at: Date.now(), alert });
+    this.clearDeviceResolveMarkers(device.id);
+    this.invalidateOverviewCache();
 
     await this.notificationsService
       .notifyRoles([Role.SYSTEM_ADMIN, Role.IT_MANAGER, Role.IT_ASSISTANT], {
@@ -936,31 +1176,67 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     return alert;
   }
 
+  private clearDeviceResolveMarkers(deviceId: string) {
+    for (const key of this.alertResolveCheckedAt.keys()) {
+      if (key.startsWith(`${deviceId}:`)) {
+        this.alertResolveCheckedAt.delete(key);
+      }
+    }
+  }
+
   private async resolveDeviceAlerts(deviceId: string, metricKeys: string[]) {
-    const snap = await this.firebaseService
-      .collection(this.ALERTS_COL)
-      .where('deviceId', '==', deviceId)
-      .get();
+    if (!metricKeys || metricKeys.length === 0) return;
+    const sortedKeys = Array.from(new Set(metricKeys)).sort();
+    const checkKey = `${deviceId}:${sortedKeys.join(',')}`;
+    if (Date.now() - (this.alertResolveCheckedAt.get(checkKey) || 0) < this.ALERT_RESOLVE_RECHECK_MS) {
+      return;
+    }
+
+    let snap: FirebaseFirestore.QuerySnapshot;
+    try {
+      snap = await this.firebaseService
+        .collection(this.ALERTS_COL)
+        .where('deviceId', '==', deviceId)
+        .where('metricKey', 'in', sortedKeys)
+        .limit(50)
+        .get();
+    } catch {
+      snap = await this.firebaseService
+        .collection(this.ALERTS_COL)
+        .where('deviceId', '==', deviceId)
+        .limit(100)
+        .get();
+    }
 
     const now = new Date().toISOString();
+    const toResolve = snap.docs.filter((d) => {
+      const data = d.data() as any;
+      return data.status !== 'RESOLVED' && sortedKeys.includes(data.metricKey);
+    });
+
+    if (toResolve.length === 0) {
+      this.alertResolveCheckedAt.set(checkKey, Date.now());
+      return;
+    }
+
     await Promise.all(
-      snap.docs
-        .filter((d) => {
-          const data = d.data() as any;
-          return data.status !== 'RESOLVED' && metricKeys.includes(data.metricKey);
-        })
-        .map((d) =>
-          d.ref.set(
-            {
-              status: 'RESOLVED',
-              resolvedByName: 'Auto-Recovered',
-              resolvedAt: now,
-              updatedAt: now,
-            },
-            { merge: true },
-          ),
+      toResolve.map((d) =>
+        d.ref.set(
+          {
+            status: 'RESOLVED',
+            resolvedByName: 'Auto-Recovered',
+            resolvedAt: now,
+            updatedAt: now,
+          },
+          { merge: true },
         ),
+      ),
     );
+    this.alertResolveCheckedAt.set(checkKey, Date.now());
+    for (const key of sortedKeys) {
+      this.alertEnsureCache.delete(`${deviceId}:${key}`);
+    }
+    this.invalidateOverviewCache();
   }
 
   async acknowledgeAlert(id: string, user: any) {
@@ -978,6 +1254,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       },
       { merge: true },
     );
+    this.invalidateOverviewCache();
     const updated = await ref.get();
     return { id: updated.id, ...(updated.data() as any) };
   }
@@ -998,6 +1275,10 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       },
       { merge: true },
     );
+    if (alertData?.deviceId && alertData?.metricKey) {
+      this.alertEnsureCache.delete(`${alertData.deviceId}:${alertData.metricKey}`);
+    }
+    this.invalidateOverviewCache();
 
     // If this was a device defect/error alert, clear active error count if no error alerts remain open
     if (alertData?.deviceId) {
@@ -1013,18 +1294,19 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         );
       });
       if (nonThresholdOpen.length === 0) {
+        const resetPatch = {
+          activeCriticalErrorCount: 0,
+          activeWarningErrorCount: 0,
+          lastErrorMessage: '',
+          updatedAt: now,
+        };
         await this.firebaseService
           .doc(this.DEVICES_COL, alertData.deviceId)
-          .set(
-            {
-              activeCriticalErrorCount: 0,
-              activeWarningErrorCount: 0,
-              lastErrorMessage: '',
-              updatedAt: now,
-            },
-            { merge: true },
-          )
+          .set(resetPatch, { merge: true })
           .catch(() => {});
+        if (this.deviceCache.has(alertData.deviceId)) {
+          this.cachePatchDevice(alertData.deviceId, resetPatch);
+        }
       }
     }
 
@@ -1038,15 +1320,16 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     if (!snap.exists) throw new NotFoundException('Monitored device not found');
 
     const now = new Date().toISOString();
-    await devRef.set(
-      {
-        activeCriticalErrorCount: 0,
-        activeWarningErrorCount: 0,
-        lastErrorMessage: '',
-        updatedAt: now,
-      },
-      { merge: true },
-    );
+    const errorResetPatch = {
+      activeCriticalErrorCount: 0,
+      activeWarningErrorCount: 0,
+      lastErrorMessage: '',
+      updatedAt: now,
+    };
+    await devRef.set(errorResetPatch, { merge: true });
+    if (this.deviceCache.has(deviceId)) {
+      this.cachePatchDevice(deviceId, errorResetPatch);
+    }
 
     const alertSnap = await this.firebaseService
       .collection(this.ALERTS_COL)
@@ -1076,6 +1359,9 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         ),
     );
 
+    if (this.deviceCache.has(deviceId)) {
+      return { ...(this.deviceCache.get(deviceId) as any) };
+    }
     const updated = await devRef.get();
     return { id: updated.id, ...(updated.data() as any) };
   }
@@ -1106,11 +1392,10 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     const severity =
       String(body?.severity || '').toUpperCase() === 'CRITICAL' ? 'CRITICAL' : 'WARNING';
 
-    // Find matching RMM device for this Employee / HOD
-    const snap = await this.firebaseService.collection(this.DEVICES_COL).get();
+    // Find matching RMM device for this Employee / HOD from the in-memory cache
+    await this.ensureDevicesLoaded();
     const norm = (v?: string) => String(v || '').trim().toLowerCase();
-    let devDoc = snap.docs.find((d) => {
-      const x: any = d.data();
+    const matched = Array.from(this.deviceCache.values()).find((x: any) => {
       if (body?.hostname && norm(x.hostname) === norm(body.hostname)) return true;
       if (actorEmail && norm(x.assignedToEmail) === actorEmail) return true;
       if (actorName && norm(x.assignedToName) === norm(actorName)) return true;
@@ -1118,8 +1403,8 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     });
 
     let device: any;
-    if (devDoc) {
-      device = { id: devDoc.id, ...(devDoc.data() as any) };
+    if (matched) {
+      device = { ...matched };
     } else {
       const id = `rmm-${uuidv4().slice(0, 10)}`;
       device = {
@@ -1139,7 +1424,9 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         createdAt: now,
         updatedAt: now,
       };
-      await this.firebaseService.doc(this.DEVICES_COL, id).set(device);
+      this.deviceCache.set(id, device);
+      await this.persistDeviceSafely(id);
+      this.invalidateOverviewCache();
     }
 
     const errEntry = {
@@ -1155,18 +1442,16 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     const nextErrors = [errEntry, ...(Array.isArray(device.recentErrors) ? device.recentErrors : [])].slice(0, 30);
     const critDelta = severity === 'CRITICAL' ? 1 : 0;
     const warnDelta = severity === 'CRITICAL' ? 0 : 1;
-
-    await this.firebaseService.doc(this.DEVICES_COL, device.id).set(
-      {
-        recentErrors: nextErrors,
-        activeCriticalErrorCount: Number(device.activeCriticalErrorCount || 0) + critDelta,
-        activeWarningErrorCount: Number(device.activeWarningErrorCount || 0) + warnDelta,
-        lastErrorAt: now,
-        lastErrorMessage: `[${category}] ${errEntry.message}`,
-        updatedAt: now,
-      },
-      { merge: true },
-    );
+    const devicePatch = {
+      recentErrors: nextErrors,
+      activeCriticalErrorCount: Number(device.activeCriticalErrorCount || 0) + critDelta,
+      activeWarningErrorCount: Number(device.activeWarningErrorCount || 0) + warnDelta,
+      lastErrorAt: now,
+      lastErrorMessage: `[${category}] ${errEntry.message}`,
+      updatedAt: now,
+    };
+    this.cachePatchDevice(device.id, devicePatch);
+    await this.persistDeviceSafely(device.id);
 
     const uniqueKey = `USR_ERR_${uuidv4().slice(0, 6)}`;
     const alert = await this.ensureAlert(
@@ -1274,15 +1559,15 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     body: { command: string; presetName?: string; kind?: string },
     user: any,
   ) {
-    const devSnap = await this.firebaseService.doc(this.DEVICES_COL, deviceId).get();
-    if (!devSnap.exists) throw new NotFoundException('Monitored device not found');
+    const cachedDev = await this.getDeviceFromCache(deviceId);
+    if (!cachedDev) throw new NotFoundException('Monitored device not found');
 
     const commandText = String(body?.command || '').trim();
     if (!commandText) {
       throw new BadRequestException('Command script cannot be empty');
     }
 
-    const dev: any = devSnap.data();
+    const dev: any = cachedDev;
     const id = `rmm-cmd-${uuidv4().slice(0, 8)}`;
     const now = new Date().toISOString();
     const record = {
@@ -1304,6 +1589,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     };
 
     await this.firebaseService.doc(this.COMMANDS_COL, id).set(record);
+    this.invalidateOverviewCache();
     return record;
   }
 
@@ -1331,8 +1617,8 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     },
     user: any,
   ) {
-    const devSnap = await this.firebaseService.doc(this.DEVICES_COL, deviceId).get();
-    if (!devSnap.exists) throw new NotFoundException('Monitored device not found');
+    const cachedDev = await this.getDeviceFromCache(deviceId);
+    if (!cachedDev) throw new NotFoundException('Monitored device not found');
 
     const scope: CleanupScope =
       body?.scope && CLEANUP_SCRIPTS[body.scope]
@@ -1346,7 +1632,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     }
 
     const template = CLEANUP_SCRIPTS[scope];
-    const dev: any = devSnap.data();
+    const dev: any = cachedDev;
     const isApprover =
       user?.role === Role.SYSTEM_ADMIN || user?.role === Role.IT_MANAGER;
 
@@ -1384,6 +1670,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     };
 
     await this.firebaseService.doc(this.COMMANDS_COL, id).set(record);
+    this.invalidateOverviewCache();
 
     if (!isApprover) {
       await this.notificationsService
@@ -1429,6 +1716,7 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     };
 
     await ref.set(updates, { merge: true });
+    this.invalidateOverviewCache();
 
     if (cmd.requestedById && cmd.requestedById !== user?.sub) {
       await this.notificationsService
@@ -1621,27 +1909,27 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
 
   async syncDeviceToAsset(deviceId: string) {
     const devRef = this.firebaseService.doc(this.DEVICES_COL, deviceId);
-    const devSnap = await devRef.get();
-    if (!devSnap.exists) throw new NotFoundException('Monitored device not found');
+    const cachedDev = await this.getDeviceFromCache(deviceId);
+    if (!cachedDev) throw new NotFoundException('Monitored device not found');
 
-    const dev: any = { id: devSnap.id, ...(devSnap.data() as any) };
-    const assetsSnap = await this.firebaseService.collection('assets').get();
+    const dev: any = { ...cachedDev };
+    const assets = await this.getDirectory('assets');
     const norm = (v?: string) => String(v || '').trim().toLowerCase();
 
-    let matchedDoc: FirebaseFirestore.QueryDocumentSnapshot | undefined;
+    let matchedAsset: any | undefined;
     if (dev.assetId) {
-      matchedDoc = assetsSnap.docs.find((a) => a.id === dev.assetId);
+      matchedAsset = assets.find((a: any) => a.id === dev.assetId);
     }
-    if (!matchedDoc && dev.serialNumber) {
+    if (!matchedAsset && dev.serialNumber) {
       const targetSerial = norm(dev.serialNumber);
-      matchedDoc = assetsSnap.docs.find(
-        (a) => norm(a.data()?.serialNumber) === targetSerial && targetSerial.length > 2,
+      matchedAsset = assets.find(
+        (a: any) => norm(a.serialNumber) === targetSerial && targetSerial.length > 2,
       );
     }
-    if (!matchedDoc && dev.hostname) {
+    if (!matchedAsset && dev.hostname) {
       const targetHost = norm(dev.hostname);
-      matchedDoc = assetsSnap.docs.find(
-        (a) => norm(a.data()?.computerName) === targetHost && targetHost.length > 2,
+      matchedAsset = assets.find(
+        (a: any) => norm(a.computerName) === targetHost && targetHost.length > 2,
       );
     }
 
@@ -1654,11 +1942,9 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       const shortLogin = norm(rawLogin.includes('\\') ? rawLogin.split('\\').pop() : rawLogin);
 
       if (targetEmail || targetName || shortLogin.length >= 3) {
-        const usersSnap = await this.firebaseService.collection('users').get();
+        const users = await this.getDirectory('users');
         resolvedUser =
-          usersSnap.docs
-            .map((u) => ({ id: u.id, ...(u.data() as any) }))
-            .find((u) => {
+          users.find((u: any) => {
               const uEmail = norm(u.email);
               const uName = norm(
                 u.displayName || `${u.firstName || ''} ${u.lastName || ''}`.trim(),
@@ -1694,8 +1980,8 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       dev.department || resolvedUser?.departmentName || resolvedUser?.department || '';
 
     const now = new Date().toISOString();
-    if (matchedDoc) {
-      const assetData: any = matchedDoc.data();
+    if (matchedAsset) {
+      const assetData: any = matchedAsset;
       const syncedFields = this.buildRmmAssetFields(dev, assetData);
       const nextAssignedName = assetData.assignedToName || effectiveAssignedToName || null;
       const nextAssignedEmail =
@@ -1723,23 +2009,25 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         rmmLastSeenAt: dev.lastSeenAt || now,
         updatedAt: now,
       };
-      await matchedDoc.ref.set(updates, { merge: true });
-      await devRef.set(
-        {
-          assetId: matchedDoc.id,
-          assetTag: assetData.assetCode || assetData.assetTag || '',
-          ...(nextAssignedName && !dev.assignedToName ? { assignedToName: nextAssignedName } : {}),
-          ...(nextAssignedEmail && !dev.assignedToEmail ? { assignedToEmail: nextAssignedEmail } : {}),
-          updatedAt: now,
-        },
-        { merge: true },
-      );
+      await this.firebaseService
+        .doc('assets', matchedAsset.id)
+        .set(updates, { merge: true });
+      this.updateDirectoryItem('assets', matchedAsset.id, { ...assetData, ...updates });
+      const deviceAssetPatch = {
+        assetId: matchedAsset.id,
+        assetTag: assetData.assetCode || assetData.assetTag || '',
+        ...(nextAssignedName && !dev.assignedToName ? { assignedToName: nextAssignedName } : {}),
+        ...(nextAssignedEmail && !dev.assignedToEmail ? { assignedToEmail: nextAssignedEmail } : {}),
+        updatedAt: now,
+      };
+      await devRef.set(deviceAssetPatch, { merge: true });
+      this.cachePatchDevice(deviceId, deviceAssetPatch);
       return {
         synced: true,
         action: 'UPDATED_EXISTING_ASSET',
-        assetId: matchedDoc.id,
-        assetTag: assetData.assetCode || assetData.assetTag || matchedDoc.id,
-        asset: { id: matchedDoc.id, ...assetData, ...updates },
+        assetId: matchedAsset.id,
+        assetTag: assetData.assetCode || assetData.assetTag || matchedAsset.id,
+        asset: { id: matchedAsset.id, ...assetData, ...updates },
       };
     }
 
@@ -1794,14 +2082,14 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     };
 
     await this.firebaseService.doc('assets', newAssetId).set(newAsset);
-    await devRef.set(
-      {
-        assetId: newAssetId,
-        assetTag,
-        updatedAt: now,
-      },
-      { merge: true },
-    );
+    this.updateDirectoryItem('assets', newAssetId, newAsset, true);
+    const newAssetDevicePatch = {
+      assetId: newAssetId,
+      assetTag,
+      updatedAt: now,
+    };
+    await devRef.set(newAssetDevicePatch, { merge: true });
+    this.cachePatchDevice(deviceId, newAssetDevicePatch);
 
     return {
       synced: true,
@@ -1827,13 +2115,12 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     try {
       // 1. Try matching existing IT asset by serialNumber, hostname, or macAddress
       if (!assetId || !assignedToName) {
-        const assetsSnap = await this.firebaseService.collection('assets').get();
+        const assets = await this.getDirectory('assets');
         const serial = norm(payload?.serialNumber || prev.serialNumber);
         const host = norm(payload?.hostname || prev.hostname);
         const mac = norm(payload?.macAddress || prev.macAddress);
 
-        const matchedAsset = assetsSnap.docs.find((d) => {
-          const a: any = d.data();
+        const matchedAsset = assets.find((a: any) => {
           if (serial && serial.length > 2 && norm(a.serialNumber) === serial) return true;
           if (host && host.length > 2 && norm(a.computerName) === host) return true;
           if (mac && mac.length > 5 && norm(a.macAddress) === mac) return true;
@@ -1841,14 +2128,15 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         });
 
         if (matchedAsset) {
-          const a: any = matchedAsset.data();
           assetId = matchedAsset.id;
-          assetTag = a.assetCode || a.assetTag || assetTag;
-          if (!assignedToName && a.assignedToName) assignedToName = a.assignedToName;
-          if (!assignedToEmail && a.assignedToEmail) assignedToEmail = String(a.assignedToEmail).toLowerCase();
-          if (!company && a.company) company = a.company;
-          if (!department && (a.departmentName || a.department)) {
-            department = a.departmentName || a.department;
+          assetTag = matchedAsset.assetCode || matchedAsset.assetTag || assetTag;
+          if (!assignedToName && matchedAsset.assignedToName) assignedToName = matchedAsset.assignedToName;
+          if (!assignedToEmail && matchedAsset.assignedToEmail) {
+            assignedToEmail = String(matchedAsset.assignedToEmail).toLowerCase();
+          }
+          if (!company && matchedAsset.company) company = matchedAsset.company;
+          if (!department && (matchedAsset.departmentName || matchedAsset.department)) {
+            department = matchedAsset.departmentName || matchedAsset.department;
           }
         }
       }
@@ -1857,9 +2145,8 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       const rawLogin = String(payload?.loggedInUser || prev.loggedInUser || '').trim();
       const shortUser = rawLogin.includes('\\') ? rawLogin.split('\\').pop() || '' : rawLogin;
       if (assignedToEmail || shortUser) {
-        const usersSnap = await this.firebaseService.collection('users').get();
-        const matchedUser = usersSnap.docs.find((d) => {
-          const u: any = d.data();
+        const users = await this.getDirectory('users');
+        const matchedUser = users.find((u: any) => {
           if (assignedToEmail && norm(u.email) === assignedToEmail) return true;
           if (shortUser && shortUser.length >= 3) {
             const uEmailPrefix = norm(u.email).split('@')[0];
@@ -1872,14 +2159,13 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
         });
 
         if (matchedUser) {
-          const u: any = matchedUser.data();
-          if (!assignedToName) assignedToName = u.displayName || '';
-          if (!assignedToEmail) assignedToEmail = String(u.email || '').toLowerCase();
-          if (!company && u.company) company = u.company;
-          if (!department && (u.departmentName || u.department)) {
-            department = u.departmentName || u.department;
+          if (!assignedToName) assignedToName = matchedUser.displayName || '';
+          if (!assignedToEmail) assignedToEmail = String(matchedUser.email || '').toLowerCase();
+          if (!company && matchedUser.company) company = matchedUser.company;
+          if (!department && (matchedUser.departmentName || matchedUser.department)) {
+            department = matchedUser.departmentName || matchedUser.department;
           }
-          if (!ownerRole && u.role) ownerRole = u.role;
+          if (!ownerRole && matchedUser.role) ownerRole = matchedUser.role;
         }
       }
     } catch (err) {
@@ -1906,12 +2192,11 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
 
     const settings = await this.getSettings();
     const now = new Date().toISOString();
-    const snap = await this.firebaseService.collection(this.DEVICES_COL).get();
+    await this.ensureDevicesLoaded();
     const norm = (v?: string) => String(v || '').trim().toLowerCase();
 
-    const existingDoc = snap.docs.find((d) => {
-      const data: any = d.data();
-      if (payload?.deviceId && d.id === payload.deviceId) return true;
+    const targeted = payload?.deviceId ? this.deviceCache.get(String(payload.deviceId)) : null;
+    const existing = targeted || Array.from(this.deviceCache.values()).find((data: any) => {
       if (
         payload?.serialNumber &&
         data.serialNumber &&
@@ -1929,8 +2214,9 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       return norm(data.hostname) === norm(hostname);
     });
 
-    const id = existingDoc ? existingDoc.id : `rmm-${uuidv4().slice(0, 10)}`;
-    const prev: any = existingDoc ? existingDoc.data() : {};
+    const id = existing ? existing.id : `rmm-${uuidv4().slice(0, 10)}`;
+    const prev: any = existing || {};
+    const isNewDevice = !existing;
 
     const drives: RmmDriveInfo[] = Array.isArray(payload?.drives)
       ? payload.drives
@@ -2092,7 +2378,24 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
     nextDevice.status = computed.status;
     nextDevice.statusReason = computed.reason || 'Healthy';
 
-    await this.firebaseService.doc(this.DEVICES_COL, id).set(nextDevice, { merge: true });
+    const prevStatus = prev.status;
+    const prevStatusReason = prev.statusReason;
+    this.deviceCache.set(id, nextDevice);
+    const nowMs = Date.now();
+    const lastPersist = this.devicePersistedAt.get(id) || 0;
+    const shouldPersist =
+      isNewDevice ||
+      prevStatus !== nextDevice.status ||
+      prevStatusReason !== nextDevice.statusReason ||
+      freshErrors.length > 0 ||
+      nowMs - lastPersist >= this.DEVICE_PERSIST_INTERVAL_MS;
+    this.dirtyDeviceIds.add(id);
+    if (shouldPersist) {
+      await this.persistDeviceSafely(id);
+    }
+    if (isNewDevice) {
+      this.invalidateOverviewCache();
+    }
 
     // Clear offline alerts since device just checked in
     await this.resolveDeviceAlerts(id, ['OFFLINE', 'PROBE_DOWN']);
@@ -2227,14 +2530,16 @@ export class RmmService implements OnModuleInit, OnModuleDestroy {
       !prev.trayMigratedV140At;
 
     if (needsSilentTaskUpgrade) {
-      await this.firebaseService
-        .doc(this.DEVICES_COL, id)
-        .set({ silentLauncherMigratedAt: now, trayMigratedV140At: now }, { merge: true })
-        .catch(() => {});
+      this.cachePatchDevice(id, { silentLauncherMigratedAt: now, trayMigratedV140At: now });
+      await this.persistDeviceSafely(id);
     }
 
     if (settings.syncToAssets && nextDevice.assetId) {
-      await this.syncDeviceToAsset(id).catch(() => {});
+      const lastAssetSync = this.assetSyncAt.get(id) || 0;
+      if (Date.now() - lastAssetSync >= this.ASSET_SYNC_INTERVAL_MS) {
+        this.assetSyncAt.set(id, Date.now());
+        await this.syncDeviceToAsset(id).catch(() => {});
+      }
     }
 
     const trayOrigin = String(
@@ -2395,21 +2700,19 @@ if ($AgentFile) {
     );
     const norm = (v?: string) => String(v || '').trim().toLowerCase();
 
-    // Find any IT Asset assigned to this user in IT Inventory
+    // Find any IT Asset assigned to this user in IT Inventory (cached directory)
     let linkedAsset: any = null;
     try {
-      const assetsSnap = await this.firebaseService.collection('assets').get();
-      const userAssets = assetsSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as any) }))
-        .filter((a) => {
-          if (userId && a.assignedToId === userId) return true;
-          if (email && norm(a.assignedToEmail) === email) return true;
-          if (displayName && norm(a.assignedToName) === norm(displayName)) return true;
-          return false;
-        });
+      const assets = await this.getDirectory('assets');
+      const userAssets = assets.filter((a: any) => {
+        if (userId && a.assignedToId === userId) return true;
+        if (email && norm(a.assignedToEmail) === email) return true;
+        if (displayName && norm(a.assignedToName) === norm(displayName)) return true;
+        return false;
+      });
 
       linkedAsset =
-        userAssets.find((a) => {
+        userAssets.find((a: any) => {
           const dt = norm(a.deviceType || a.type);
           return dt.includes('laptop') || dt.includes('desktop') || dt.includes('workstation');
         }) ||
@@ -2419,12 +2722,12 @@ if ($AgentFile) {
       // ignore lookup error
     }
 
-    const snap = await this.firebaseService.collection(this.DEVICES_COL).get();
-    const existingDoc =
-      (sessionUid &&
-        snap.docs.find((d) => (d.data() as any)?.sessionUid === sessionUid)) ||
-      snap.docs.find((d) => {
-        const data: any = d.data();
+    await this.ensureDevicesLoaded();
+    const cachedDevices = Array.from(this.deviceCache.values());
+    const existing = cachedDevices.find((d: any) =>
+      sessionUid ? d.sessionUid === sessionUid : false,
+    ) ||
+      cachedDevices.find((data: any) => {
         if (data.monitorType !== 'AGENT') return false;
         if (email && norm(data.assignedToEmail) === email) return true;
         if (linkedAsset?.id && data.assetId === linkedAsset.id) return true;
@@ -2436,8 +2739,7 @@ if ($AgentFile) {
         }
         return false;
       }) ||
-      snap.docs.find((d) => {
-        const data: any = d.data();
+      cachedDevices.find((data: any) => {
         return (
           data.monitorType === 'WEB_SESSION' &&
           email &&
@@ -2446,11 +2748,10 @@ if ($AgentFile) {
         );
       });
 
-    const isNativeAgent = existingDoc?.data()?.monitorType === 'AGENT';
-    const id = existingDoc
-      ? existingDoc.id
-      : `rmm-web-${uuidv4().slice(0, 10)}`;
-    const prev: any = existingDoc ? existingDoc.data() : {};
+    const isNativeAgent = existing?.monitorType === 'AGENT';
+    const id = existing ? existing.id : `rmm-web-${uuidv4().slice(0, 10)}`;
+    const prev: any = existing || {};
+    const isNewDevice = !existing;
 
     if (isNativeAgent) {
       const sessionPatch: any = {
@@ -2474,9 +2775,20 @@ if ($AgentFile) {
       sessionPatch.status = computed.status;
       sessionPatch.statusReason = computed.reason || 'Healthy';
 
-      await this.firebaseService
-        .doc(this.DEVICES_COL, id)
-        .set(sessionPatch, { merge: true });
+      const merged = { ...prev, ...sessionPatch };
+      this.deviceCache.set(id, merged);
+      this.dirtyDeviceIds.add(id);
+      const prevStatus = prev.status;
+      const prevStatusReason = prev.statusReason;
+      const nowMs = Date.now();
+      const lastPersist = this.devicePersistedAt.get(id) || 0;
+      if (
+        prevStatus !== merged.status ||
+        prevStatusReason !== merged.statusReason ||
+        nowMs - lastPersist >= this.DEVICE_PERSIST_INTERVAL_MS
+      ) {
+        await this.persistDeviceSafely(id);
+      }
       if (computed.status !== 'OFFLINE') {
         await this.resolveDeviceAlerts(id, ['OFFLINE', 'PROBE_DOWN']);
       }
@@ -2617,7 +2929,21 @@ if ($AgentFile) {
       nextDevice.statusReason = computed.reason;
     }
 
-    await this.firebaseService.doc(this.DEVICES_COL, id).set(nextDevice, { merge: true });
+    const prevStatus = prev.status;
+    const prevStatusReason = prev.statusReason;
+    this.deviceCache.set(id, nextDevice);
+    this.dirtyDeviceIds.add(id);
+    const nowMs = Date.now();
+    const lastPersist = this.devicePersistedAt.get(id) || 0;
+    if (
+      isNewDevice ||
+      prevStatus !== nextDevice.status ||
+      prevStatusReason !== nextDevice.statusReason ||
+      nowMs - lastPersist >= this.DEVICE_PERSIST_INTERVAL_MS
+    ) {
+      await this.persistDeviceSafely(id);
+    }
+    if (isNewDevice) this.invalidateOverviewCache();
     await this.resolveDeviceAlerts(id, ['OFFLINE', 'PROBE_DOWN']);
 
     return {
@@ -2634,11 +2960,10 @@ if ($AgentFile) {
   ) {
     const email = String(user?.email || '').trim().toLowerCase();
     const sessionUid = String(payload?.sessionUid || '').trim();
-    const snap = await this.firebaseService.collection(this.DEVICES_COL).get();
+    await this.ensureDevicesLoaded();
     const norm = (v?: string) => String(v || '').trim().toLowerCase();
 
-    const targetDocs = snap.docs.filter((d) => {
-      const data: any = d.data();
+    const targetDevices = Array.from(this.deviceCache.values()).filter((data: any) => {
       const isWebSession = data.monitorType === 'WEB_SESSION';
       const isAgent = data.monitorType === 'AGENT';
       if (!isWebSession && !isAgent) return false;
@@ -2649,7 +2974,7 @@ if ($AgentFile) {
       return false;
     });
 
-    if (targetDocs.length === 0) {
+    if (targetDevices.length === 0) {
       return { ok: true, updated: 0 };
     }
 
@@ -2657,8 +2982,8 @@ if ($AgentFile) {
     const reason = String(payload?.reason || 'User signed out / session disconnected').trim();
     const settings = await this.getSettings();
 
-    for (const docSnap of targetDocs) {
-      const dev: any = { id: docSnap.id, ...(docSnap.data() as any) };
+    for (const cachedDev of targetDevices) {
+      const dev: any = cachedDev;
 
       if (dev.monitorType === 'AGENT') {
         const sessionPatch: any = {
@@ -2673,7 +2998,8 @@ if ($AgentFile) {
         sessionPatch.status = computed.status;
         sessionPatch.statusReason =
           computed.reason || (computed.status === 'ONLINE' ? 'Healthy' : reason);
-        await docSnap.ref.set(sessionPatch, { merge: true });
+        this.cachePatchDevice(dev.id, sessionPatch);
+        await this.persistDeviceSafely(dev.id);
 
         if (payload?.triggerAlert && computed.status === 'OFFLINE') {
           await this.ensureAlert(
@@ -2686,22 +3012,21 @@ if ($AgentFile) {
         continue;
       }
 
-      await docSnap.ref.set(
-        {
-          sessionOnline: false,
-          sessionOfflineAt: now,
-          lastProbeStatus: 'DOWN',
-          lastProbeError: reason,
-          status: 'OFFLINE',
-          statusReason: reason,
-          updatedAt: now,
-        },
-        { merge: true },
-      );
+      const webPatch = {
+        sessionOnline: false,
+        sessionOfflineAt: now,
+        lastProbeStatus: 'DOWN',
+        lastProbeError: reason,
+        status: 'OFFLINE',
+        statusReason: reason,
+        updatedAt: now,
+      };
+      this.cachePatchDevice(dev.id, webPatch);
+      await this.persistDeviceSafely(dev.id);
 
       if (payload?.triggerAlert) {
         await this.ensureAlert(
-          { ...dev, status: 'OFFLINE' },
+          { ...dev, ...webPatch },
           'OFFLINE',
           'CRITICAL',
           `${dev.displayName || dev.hostname} went offline (${reason})`,
@@ -2709,7 +3034,7 @@ if ($AgentFile) {
       }
     }
 
-    return { ok: true, updated: targetDocs.length };
+    return { ok: true, updated: targetDevices.length };
   }
 
   // Public Spiceworks-style LAN Discovery Scanner push
@@ -2732,13 +3057,13 @@ if ($AgentFile) {
       throw new BadRequestException('hosts array is required');
     }
 
-    const snap = await this.firebaseService.collection(this.DEVICES_COL).get();
+    await this.ensureDevicesLoaded();
     const existingByIpOrMac = new Map<string, { id: string; data: any }>();
-    for (const doc of snap.docs) {
-      const data: any = doc.data();
-      if (data.ipAddress) existingByIpOrMac.set(`ip:${data.ipAddress.trim()}`, { id: doc.id, data });
+    for (const cached of Array.from(this.deviceCache.values())) {
+      const data: any = cached;
+      if (data.ipAddress) existingByIpOrMac.set(`ip:${data.ipAddress.trim()}`, { id: data.id, data });
       if (data.macAddress) {
-        existingByIpOrMac.set(`mac:${data.macAddress.trim().toLowerCase()}`, { id: doc.id, data });
+        existingByIpOrMac.set(`mac:${data.macAddress.trim().toLowerCase()}`, { id: data.id, data });
       }
     }
 
@@ -2784,7 +3109,26 @@ if ($AgentFile) {
         createdAt: prev.createdAt || now,
       };
 
-      await this.firebaseService.doc(this.DEVICES_COL, id).set(docData, { merge: true });
+      this.deviceCache.set(id, docData);
+      existingByIpOrMac.set(`ip:${ip}`, { id, data: docData });
+      if (mac) existingByIpOrMac.set(`mac:${mac.toLowerCase()}`, { id, data: docData });
+      const nowMs = Date.now();
+      const isNew = !match;
+      const meaningfulChange =
+        isNew ||
+        prev.status !== docData.status ||
+        prev.ipAddress !== docData.ipAddress ||
+        prev.hostname !== docData.hostname ||
+        prev.macAddress !== docData.macAddress;
+      const lastPersist = this.devicePersistedAt.get(id) || 0;
+      if (meaningfulChange || nowMs - lastPersist >= this.DEVICE_PERSIST_INTERVAL_MS) {
+        this.dirtyDeviceIds.add(id);
+        await this.persistDeviceSafely(id);
+      } else {
+        this.dirtyDeviceIds.add(id);
+      }
+      if (isNew) this.invalidateOverviewCache();
+
       if (!host.online && prev.status === 'ONLINE') {
         await this.ensureAlert(
           docData,

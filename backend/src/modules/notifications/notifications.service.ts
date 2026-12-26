@@ -12,15 +12,71 @@ export interface SendNotificationDto {
   referenceType?: string;
 }
 
+interface NotificationCacheEntry {
+  at: number;
+  items: any[];
+  unreadCount: number;
+}
+
 @Injectable()
 export class NotificationsService {
   private readonly logger = new Logger(NotificationsService.name);
   private readonly COLLECTION = 'notifications';
+  private readonly CACHE_TTL_MS = 10 * 60_000;
+  private readonly notificationCache = new Map<string, NotificationCacheEntry>();
 
   constructor(
     private firebaseService: FirebaseService,
     private notificationsGateway: NotificationsGateway,
   ) {}
+
+  private async loadUserNotificationCache(
+    userId: string,
+  ): Promise<NotificationCacheEntry> {
+    const cached = this.notificationCache.get(userId);
+    if (cached && Date.now() - cached.at < this.CACHE_TTL_MS) {
+      return cached;
+    }
+
+    try {
+      const snap = await this.firebaseService
+        .collection(this.COLLECTION)
+        .where('userId', '==', userId)
+        .get();
+
+      const all = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      all.sort(
+        (a: any, b: any) =>
+          new Date(b.createdAt || 0).getTime() -
+          new Date(a.createdAt || 0).getTime(),
+      );
+      const entry: NotificationCacheEntry = {
+        at: Date.now(),
+        items: all.slice(0, 50),
+        unreadCount: all.filter((n: any) => !n.isRead).length,
+      };
+      this.notificationCache.set(userId, entry);
+      if (this.notificationCache.size > 1000) {
+        const oldestKey = this.notificationCache.keys().next().value;
+        if (oldestKey) this.notificationCache.delete(oldestKey);
+      }
+      return entry;
+    } catch (err) {
+      // Keep serving the last known notifications during quota/network outages.
+      if (cached) return cached;
+      throw err;
+    }
+  }
+
+  private updateCachedNotification(
+    userId: string,
+    updater: (entry: NotificationCacheEntry) => void,
+  ) {
+    const cached = this.notificationCache.get(userId);
+    if (!cached) return;
+    updater(cached);
+    cached.at = Date.now();
+  }
 
   async sendNotification(dto: SendNotificationDto) {
     if (!dto.userId) return null;
@@ -38,9 +94,15 @@ export class NotificationsService {
       referenceType: dto.referenceType || null,
       isRead: false,
       createdAt: now,
+      readAt: null,
     };
 
     await this.firebaseService.doc(this.COLLECTION, id).set(notification);
+
+    this.updateCachedNotification(dto.userId, (entry) => {
+      entry.items = [notification, ...entry.items].slice(0, 50);
+      entry.unreadCount += 1;
+    });
 
     // Push real-time over WebSocket to the recipient's room
     this.notificationsGateway.emitToUser(dto.userId, 'notification', notification);
@@ -54,10 +116,20 @@ export class NotificationsService {
     excludeUserId?: string,
   ) {
     try {
-      const normalizedRoles = new Set(
-        roles.map((r) => String(r || '').trim().toUpperCase()),
+      const normalizedRoles = Array.from(
+        new Set(
+          roles
+            .map((r) => String(r || '').trim().toUpperCase())
+            .filter(Boolean),
+        ),
       );
-      const snap = await this.firebaseService.collection('users').get();
+      if (normalizedRoles.length === 0) return [];
+
+      // Targeted single-field `in` query instead of reading the whole users collection.
+      const snap = await this.firebaseService
+        .collection('users')
+        .where('role', 'in', normalizedRoles)
+        .get();
 
       const targetIds = snap.docs
         .map((d) => ({ id: d.id, ...(d.data() as any) }))
@@ -65,7 +137,7 @@ export class NotificationsService {
           if (u.isActive === false) return false;
           if (excludeUserId && u.id === excludeUserId) return false;
           const uRole = String(u.role || '').trim().toUpperCase();
-          return normalizedRoles.has(uRole);
+          return normalizedRoles.includes(uRole);
         })
         .map((u) => u.id);
 
@@ -81,17 +153,8 @@ export class NotificationsService {
   }
 
   async getUserNotifications(userId: string) {
-    const snap = await this.firebaseService
-      .collection(this.COLLECTION)
-      .where('userId', '==', userId)
-      .get();
-
-    const notifs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-    notifs.sort(
-      (a: any, b: any) =>
-        new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime(),
-    );
-    return notifs.slice(0, 50);
+    const entry = await this.loadUserNotificationCache(userId);
+    return entry.items;
   }
 
   async markAsRead(notificationId: string, userId?: string) {
@@ -109,6 +172,19 @@ export class NotificationsService {
       isRead: true,
       readAt: new Date().toISOString(),
     });
+
+    const ownerId = String(data?.userId || userId || '');
+    if (ownerId) {
+      this.updateCachedNotification(ownerId, (entry) => {
+        const target = entry.items.find((item) => item.id === notificationId);
+        if (target && !target.isRead) {
+          target.isRead = true;
+          entry.unreadCount = Math.max(0, entry.unreadCount - 1);
+        } else if (!target && !data?.isRead) {
+          entry.unreadCount = Math.max(0, entry.unreadCount - 1);
+        }
+      });
+    }
     return { success: true, id: notificationId };
   }
 
@@ -121,6 +197,10 @@ export class NotificationsService {
 
     const unreadDocs = snap.docs.filter((doc) => !doc.data()?.isRead);
     if (unreadDocs.length === 0) {
+      this.updateCachedNotification(userId, (entry) => {
+        entry.items = entry.items.map((item) => ({ ...item, isRead: true }));
+        entry.unreadCount = 0;
+      });
       return { updated: 0 };
     }
 
@@ -132,6 +212,11 @@ export class NotificationsService {
       });
       await batch.commit();
     }
+
+    this.updateCachedNotification(userId, (entry) => {
+      entry.items = entry.items.map((item) => ({ ...item, isRead: true }));
+      entry.unreadCount = 0;
+    });
 
     return { updated: unreadDocs.length };
   }
@@ -148,6 +233,19 @@ export class NotificationsService {
     }
 
     await docRef.delete();
+
+    const ownerId = String(data?.userId || userId || '');
+    if (ownerId) {
+      this.updateCachedNotification(ownerId, (entry) => {
+        const existed = entry.items.some((item) => item.id === notificationId);
+        entry.items = entry.items.filter((item) => item.id !== notificationId);
+        if (!data?.isRead) {
+          entry.unreadCount = Math.max(0, entry.unreadCount - 1);
+        } else if (!existed) {
+          // Nothing else to update for read items outside the visible window.
+        }
+      });
+    }
     return { success: true, id: notificationId };
   }
 
@@ -160,6 +258,9 @@ export class NotificationsService {
 
     const readDocs = snap.docs.filter((doc) => Boolean(doc.data()?.isRead));
     if (readDocs.length === 0) {
+      this.updateCachedNotification(userId, (entry) => {
+        entry.items = entry.items.filter((item) => !item.isRead);
+      });
       return { deleted: 0 };
     }
 
@@ -168,6 +269,10 @@ export class NotificationsService {
       readDocs.slice(i, i + 450).forEach((doc) => batch.delete(doc.ref));
       await batch.commit();
     }
+
+    this.updateCachedNotification(userId, (entry) => {
+      entry.items = entry.items.filter((item) => !item.isRead);
+    });
 
     return { deleted: readDocs.length };
   }
@@ -179,6 +284,10 @@ export class NotificationsService {
       .get();
 
     if (snap.empty) {
+      this.updateCachedNotification(userId, (entry) => {
+        entry.items = [];
+        entry.unreadCount = 0;
+      });
       return { deleted: 0 };
     }
 
@@ -188,17 +297,16 @@ export class NotificationsService {
       await batch.commit();
     }
 
+    this.updateCachedNotification(userId, (entry) => {
+      entry.items = [];
+      entry.unreadCount = 0;
+    });
+
     return { deleted: snap.size };
   }
 
   async getUnreadCount(userId: string) {
-    // Single-field query avoids Firestore composite index requirements
-    const snap = await this.firebaseService
-      .collection(this.COLLECTION)
-      .where('userId', '==', userId)
-      .get();
-
-    const unreadCount = snap.docs.filter((doc) => !doc.data()?.isRead).length;
-    return { unreadCount };
+    const entry = await this.loadUserNotificationCache(userId);
+    return { unreadCount: entry.unreadCount };
   }
 }

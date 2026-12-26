@@ -38,10 +38,17 @@ export class HttpExceptionFilter implements ExceptionFilter {
       }
     } else if (exception instanceof Error) {
       message = exception.message;
-      this.logger.error(
-        `Unhandled error: ${exception.message}`,
-        exception.stack,
-      );
+      if (/RESOURCE_EXHAUSTED|Quota exceeded/i.test(message)) {
+        status = HttpStatus.SERVICE_UNAVAILABLE;
+        message =
+          'Firebase daily quota was temporarily exceeded. Please retry shortly; usage has been throttled to prevent recurrence.';
+        this.logger.warn(`Firestore quota exceeded: ${exception.message}`);
+      } else {
+        this.logger.error(
+          `Unhandled error: ${exception.message}`,
+          exception.stack,
+        );
+      }
     }
 
     response.status(status).json({

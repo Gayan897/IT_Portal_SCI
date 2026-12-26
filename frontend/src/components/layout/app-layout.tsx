@@ -49,7 +49,10 @@ export function AppLayout() {
   const location = useLocation();
   const navigate = useNavigate();
 
-  // Global real-time WebSocket notification listener + 15s background sync fallback
+  // Global real-time WebSocket notification listener.
+  // Firestore notification reads are cached on the backend, and WebSocket is
+  // the primary delivery path; polling is only a slow fallback and refreshes
+  // when the tab becomes visible again.
   useEffect(() => {
     if (!user?.id) return;
     fetchNotifications();
@@ -60,17 +63,24 @@ export function AppLayout() {
     const onRefresh = () => {
       fetchNotifications();
     };
-    const pollTimer = setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        fetchNotifications();
-      }
-    }, 15_000);
+    let lastFetchAt = Date.now();
+    const refreshIfStale = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastFetchAt < 60_000) return;
+      lastFetchAt = Date.now();
+      fetchNotifications();
+    };
+    const pollTimer = setInterval(refreshIfStale, 5 * 60_000);
     s.on('notification', onNotif);
     window.addEventListener('sci:notifications-updated', onRefresh);
+    document.addEventListener('visibilitychange', refreshIfStale);
+    window.addEventListener('focus', refreshIfStale);
     return () => {
       clearInterval(pollTimer);
       s.off('notification', onNotif);
       window.removeEventListener('sci:notifications-updated', onRefresh);
+      document.removeEventListener('visibilitychange', refreshIfStale);
+      window.removeEventListener('focus', refreshIfStale);
     };
   }, [user?.id, fetchNotifications, pushRealtimeNotification]);
 
@@ -80,10 +90,16 @@ export function AppLayout() {
     void sendRmmSessionCheckin();
 
     const heartbeatTimer = setInterval(() => {
-      if (navigator.onLine) {
+      if (navigator.onLine && document.visibilityState === 'visible') {
         void sendRmmSessionCheckin();
       }
-    }, 45_000);
+    }, 90_000);
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        void sendRmmSessionCheckin();
+      }
+    };
 
     const onOnline = () => {
       void sendRmmSessionCheckin();
@@ -105,6 +121,7 @@ export function AppLayout() {
     window.addEventListener('offline', onOffline);
     window.addEventListener('pagehide', onPageHide);
     window.addEventListener('error', onWindowError);
+    document.addEventListener('visibilitychange', onVisible);
 
     return () => {
       clearInterval(heartbeatTimer);
@@ -112,6 +129,7 @@ export function AppLayout() {
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('error', onWindowError);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [user?.id]);
 

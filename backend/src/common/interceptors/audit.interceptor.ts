@@ -23,6 +23,22 @@ export class AuditInterceptor implements NestInterceptor {
       return next.handle();
     }
 
+    // Skip high-frequency telemetry/heartbeat and notification read-state writes.
+    // Auditing these created a new Firestore document every few seconds.
+    const auditUrl = String(request.originalUrl || request.url || '').split('?')[0];
+    const skipAuditPatterns = [
+      '/rmm/session-checkin',
+      '/rmm/session-offline',
+      '/rmm/report-error',
+      '/rmm/agent/',
+      '/notifications',
+      '/auth/logout',
+      '/auth/refresh',
+    ];
+    if (skipAuditPatterns.some((pattern) => auditUrl.includes(pattern))) {
+      return next.handle();
+    }
+
     const user = request.user;
     const startTime = Date.now();
 

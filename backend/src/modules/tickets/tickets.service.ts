@@ -16,6 +16,13 @@ import { TicketFilterDto } from './dto/ticket-filter.dto';
 export class TicketsService {
   private readonly logger = new Logger(TicketsService.name);
   private readonly COLLECTION = 'tickets';
+  private readonly statsCache = new Map<string, { at: number; data: Record<string, number> }>();
+  private staffSlowStatsCache: {
+    at: number;
+    unassigned: number;
+    overdue: number;
+    openAssignedByUser: Record<string, number>;
+  } | null = null;
 
   constructor(
     private firebaseService: FirebaseService,
@@ -739,50 +746,144 @@ export class TicketsService {
     });
   }
 
+  private createEmptyStatusCounts(): Record<string, number> {
+    return {
+      total: 0,
+      NEW: 0,
+      ASSIGNED: 0,
+      IN_PROGRESS: 0,
+      PENDING: 0,
+      RESOLVED: 0,
+      CLOSED: 0,
+      REOPENED: 0,
+      ESCALATED: 0,
+      CANCELLED: 0,
+      overdue: 0,
+      unassigned: 0,
+      allOpen: 0,
+      myAssigned: 0,
+    };
+  }
+
+  private async getStaffSlowStats() {
+    const cached = this.staffSlowStatsCache;
+    if (cached && Date.now() - cached.at < 30 * 60_000) {
+      return cached;
+    }
+    try {
+      const snapshot = await this.firebaseService.collection(this.COLLECTION).get();
+      const now = new Date().toISOString();
+      const openAssignedByUser: Record<string, number> = {};
+      let unassigned = 0;
+      let overdue = 0;
+
+      snapshot.docs.forEach((doc) => {
+        const data: any = doc.data();
+        const isOpen = !['RESOLVED', 'CLOSED', 'CANCELLED'].includes(data.status);
+        if (!isOpen) return;
+
+        if (!data.assignedToId || data.status === TicketStatus.NEW) {
+          unassigned++;
+        }
+        if (data.assignedToId) {
+          openAssignedByUser[data.assignedToId] =
+            (openAssignedByUser[data.assignedToId] || 0) + 1;
+        }
+        if (data.slaResolutionDeadline && data.slaResolutionDeadline < now) {
+          overdue++;
+        }
+      });
+
+      const entry = { at: Date.now(), unassigned, overdue, openAssignedByUser };
+      this.staffSlowStatsCache = entry;
+      return entry;
+    } catch (err) {
+      if (cached) return cached;
+      throw err;
+    }
+  }
+
   /** Get ticket counts by status for dashboard and sidebar queues */
   async getStatusCounts(user: any) {
-    let query: FirebaseFirestore.Query = this.firebaseService.collection(this.COLLECTION);
-
-    if (user.role === Role.EMPLOYEE || user.role === Role.HOD) {
-      query = query.where('requesterId', '==', user.sub);
+    const isEmployeeScope = user.role === Role.EMPLOYEE || user.role === Role.HOD;
+    const cacheKey = `${isEmployeeScope ? 'user' : 'staff'}:${user.sub || 'anonymous'}`;
+    const cached = this.statsCache.get(cacheKey);
+    const ttlMs = isEmployeeScope ? 2 * 60_000 : 30_000;
+    if (cached && Date.now() - cached.at < ttlMs) {
+      return cached.data;
     }
 
-    const snapshot = await query.get();
-    const counts: Record<string, number> = {
-      total: 0, NEW: 0, ASSIGNED: 0, IN_PROGRESS: 0,
-      PENDING: 0, RESOLVED: 0, CLOSED: 0, REOPENED: 0,
-      ESCALATED: 0, CANCELLED: 0, overdue: 0,
-      unassigned: 0, allOpen: 0, myAssigned: 0,
-    };
+    try {
+      if (!isEmployeeScope) {
+        // Aggregation count queries are billed at ~1 read per 1000 index entries
+        // instead of reading every ticket document on each dashboard poll.
+        const col = this.firebaseService.collection(this.COLLECTION);
+        const statuses = Object.values(TicketStatus);
+        const [totalRes, ...statusResults] = await Promise.all([
+          col.count().get(),
+          ...statuses.map((status) =>
+            col.where('status', '==', status).count().get(),
+          ),
+        ]);
 
-    const now = new Date().toISOString();
-    snapshot.docs.forEach((doc) => {
-      const data = doc.data();
-      counts.total++;
-      counts[data.status] = (counts[data.status] || 0) + 1;
+        const counts = this.createEmptyStatusCounts();
+        counts.total = Number(totalRes.data().count || 0);
+        statuses.forEach((status, index) => {
+          counts[status] = Number(statusResults[index].data().count || 0);
+        });
+        counts.allOpen = Math.max(
+          0,
+          counts.total - counts.RESOLVED - counts.CLOSED - counts.CANCELLED,
+        );
 
-      const isOpen = !['RESOLVED', 'CLOSED', 'CANCELLED'].includes(data.status);
-      if (isOpen) {
-        counts.allOpen = (counts.allOpen || 0) + 1;
-      }
-      if (isOpen && (!data.assignedToId || data.status === 'NEW')) {
-        counts.unassigned = (counts.unassigned || 0) + 1;
-      }
-      if (isOpen && data.assignedToId === user.sub) {
-        counts.myAssigned = (counts.myAssigned || 0) + 1;
+        // These remaining figures need a heavier pass, so refresh them only
+        // every 30 minutes (and share the result across all IT staff).
+        const slow = await this.getStaffSlowStats();
+        counts.unassigned = slow.unassigned;
+        counts.overdue = slow.overdue;
+        counts.myAssigned = slow.openAssignedByUser[user.sub] || 0;
+
+        this.statsCache.set(cacheKey, { at: Date.now(), data: counts });
+        return counts;
       }
 
-      // Check overdue (SLA resolution deadline passed and not resolved/closed)
-      if (
-        data.slaResolutionDeadline &&
-        data.slaResolutionDeadline < now &&
-        isOpen
-      ) {
-        counts.overdue++;
-      }
-    });
+      const snapshot = await this.firebaseService
+        .collection(this.COLLECTION)
+        .where('requesterId', '==', user.sub)
+        .get();
+      const counts = this.createEmptyStatusCounts();
+      const now = new Date().toISOString();
+      snapshot.docs.forEach((doc) => {
+        const data = doc.data();
+        counts.total++;
+        counts[data.status] = (counts[data.status] || 0) + 1;
 
-    return counts;
+        const isOpen = !['RESOLVED', 'CLOSED', 'CANCELLED'].includes(data.status);
+        if (isOpen) {
+          counts.allOpen++;
+        }
+        if (isOpen && (!data.assignedToId || data.status === TicketStatus.NEW)) {
+          counts.unassigned++;
+        }
+        if (isOpen && data.assignedToId === user.sub) {
+          counts.myAssigned++;
+        }
+        if (
+          data.slaResolutionDeadline &&
+          data.slaResolutionDeadline < now &&
+          isOpen
+        ) {
+          counts.overdue++;
+        }
+      });
+
+      this.statsCache.set(cacheKey, { at: Date.now(), data: counts });
+      return counts;
+    } catch (err) {
+      // Serve the previous snapshot during transient Firestore/quota issues.
+      if (cached) return cached.data;
+      throw err;
+    }
   }
 
   /** Get tickets by priority for reports */

@@ -177,6 +177,19 @@ After the first deploy, replace the placeholder Railway URLs in `CORS_ORIGIN` an
 
 ---
 
+## Firestore quota and cost controls
+
+The app is tuned to stay inside the Firebase Spark (free) daily Firestore quota:
+
+- RMM device status, session heartbeats, telemetry persistence, owner/asset lookups, alert checks, and overview responses are cached in memory; unchanged telemetry is flushed at most every 15 minutes.
+- High-frequency telemetry endpoints (`/rmm/session-checkin`, `/rmm/session-offline`, `/rmm/report-error`, `/rmm/agent/*`) and notification read-state changes are excluded from audit-log writes.
+- Notifications and unread counts are cached per user and invalidated on writes; role fan-out uses a targeted `role in [...]` query instead of reading the entire `users` collection.
+- Ticket status counts use Firestore aggregation counts with short server-side caching; frontend polling is WebSocket-first, visibility-aware, and runs at much longer fallback intervals.
+
+Firestore's Spark daily read/write/delete limits are hard quotas and cannot be made unlimited from application code. If usage still exceeds the free quota, enable billing on the Firebase project (Blaze plan), which keeps a free usage allowance and charges only for overages.
+
+---
+
 ## Windows desktop app
 
 An installable Tauri v2 desktop shell for the hosted portal lives in [`desktop/`](desktop/README.md). It runs in the system tray, can launch at startup, and supports signed automatic updates.
