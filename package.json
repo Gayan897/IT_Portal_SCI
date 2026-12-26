@@ -12,6 +12,9 @@
     "dev:hod": "npm.cmd --prefix frontend run dev:hod",
     "seed": "npm.cmd --prefix backend run seed",
     "build": "npm.cmd --prefix backend run build && npm.cmd --prefix frontend run build",
+    "desktop:install": "npm.cmd --prefix desktop install",
+    "desktop:dev": "npm.cmd --prefix desktop run dev",
+    "desktop:build": "npm.cmd --prefix desktop run build",
     "start": "node backend/dist/main"
   },
   "devDependencies": {

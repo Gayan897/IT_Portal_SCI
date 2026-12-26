@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal capability for the SCI ITSM desktop window. Remote portal pages do not receive Tauri IPC access.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

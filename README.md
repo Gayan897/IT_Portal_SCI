@@ -175,3 +175,17 @@ If a frontend was built before these values were set, trigger a **Redeploy** so 
 
 After the first deploy, replace the placeholder Railway URLs in `CORS_ORIGIN` and the `VITE_*` values with the real generated domains, then redeploy the frontends.
 
+---
+
+## Windows desktop app
+
+An installable Tauri v2 desktop shell for the hosted portal lives in [`desktop/`](desktop/README.md). It runs in the system tray, can launch at startup, and supports signed automatic updates.
+
+```powershell
+cd desktop
+npm install
+npm run build
+```
+
+The NSIS installer is written to `desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/SCI ITSM_1.0.0_x64-setup.exe` (or under `target/release/bundle/nsis/` when building without `--target`). See [`desktop/README.md`](desktop/README.md) for update signing, the GitHub release workflow, and portal URL overrides.
+

@@ -1,0 +1,18 @@
+{
+  "name": "sci-itsm-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Installable Windows desktop shell for the SCI ITSM & Service Desk portal",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "node scripts/build.mjs",
+    "build:nsis": "node scripts/build.mjs --bundles nsis",
+    "build:debug": "node scripts/build.mjs --debug --bundles nsis",
+    "icon": "tauri icon assets/app-icon.png",
+    "generate:icon": "python scripts/generate-icon.py"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1"
+  }
+}
